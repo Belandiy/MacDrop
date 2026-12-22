@@ -735,7 +735,7 @@ fn pick_files_and_folders_native(starting_dir: &str) -> Vec<String> {
 
 #[tauri::command]
 pub async fn pick_and_send_files(
-    app: AppHandle,
+    _app: AppHandle,
     state: State<'_, Arc<EngineState>>,
     target_device_id: Option<String>,
 ) -> Result<bool, String> {
@@ -756,7 +756,7 @@ pub async fn pick_and_send_files(
     let paths = {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let dir = starting_dir.clone();
-        app.run_on_main_thread(move || {
+        _app.run_on_main_thread(move || {
             let res = pick_files_and_folders_native(&dir);
             let _ = tx.send(res);
         }).map_err(|e| e.to_string())?;
@@ -793,7 +793,18 @@ pub async fn pick_and_send_folder(
     state: State<'_, Arc<EngineState>>,
     target_device_id: Option<String>,
 ) -> Result<bool, String> {
-    pick_and_send_files(app, state, target_device_id).await
+    #[cfg(target_os = "macos")]
+    return pick_and_send_files(app, state, target_device_id).await;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await else {
+            return Ok(false);
+        };
+        let path = folder.path().to_string_lossy().into_owned();
+        send_dropped_files(state, vec![path], target_device_id).await.map(|_| true)
+    }
 }
 
 #[tauri::command]
@@ -813,7 +824,12 @@ pub async fn send_dropped_files(
     );
 
     // Queue files for mobile transfer as well
-    for p in &file_paths {
+    let queue_paths = if target_device_id.as_deref() == Some("mobile-web") {
+        &[][..] // The mobile branch queues the prepared ZIP or original file.
+    } else {
+        file_paths.as_slice()
+    };
+    for p in queue_paths {
         let path_obj = std::path::Path::new(p);
         if let Ok(meta) = std::fs::metadata(path_obj) {
             let fname = path_obj
@@ -824,6 +840,7 @@ pub async fn send_dropped_files(
             let mut q = state.mobile_queue.write().await;
             q.retain(|i| i.filename != fname);
             q.push(crate::engine::MobileFileQueueItem {
+                archive: None,
                 filename: fname,
                 path: p.clone(),
                 size: meta.len(),
@@ -837,19 +854,22 @@ pub async fn send_dropped_files(
 
     // Trigger peer network transfer in background task
     let transfer_state = state.inner().clone();
-    let transfer_paths = file_paths.clone();
-    let transfer_target = target_device_id.clone();
+    let count = file_paths.len();
     tokio::spawn(async move {
-        let _ = crate::transfer::execute_peer_transfer(transfer_state, transfer_paths, transfer_target).await;
+        if let Err(error) = crate::transfer::execute_peer_transfer(
+            transfer_state.clone(), file_paths, target_device_id,
+        ).await {
+            transfer_state.logger.warn("Transfer", &error, None);
+        }
     });
 
-    Ok(serde_json::json!({ "success": true, "count": file_paths.len() }))
+    Ok(serde_json::json!({ "success": true, "count": count }))
 }
 
 #[tauri::command]
 pub async fn cancel_transfer(state: State<'_, Arc<EngineState>>) -> Result<bool, String> {
-    let mut prog = state.current_progress.write().await;
-    *prog = None;
+    let Some(cancel) = state.active.lock().unwrap().last().cloned() else { return Ok(false) };
+    cancel.cancel();
     state.logger.info("Engine", "Active transfer cancelled", None);
     Ok(true)
 }

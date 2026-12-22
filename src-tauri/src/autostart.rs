@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 /// Registers or unregisters the application from macOS LaunchAgents for auto-start on user login.

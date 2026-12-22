@@ -1,3 +1,4 @@
+import { TransferRate } from '../../components/TransferRate';
 import React, { useState } from 'react';
 import {
   X,
@@ -174,18 +175,6 @@ export default function ClassicNativeDesign(props: DesignProps) {
       ? Math.min(100, Math.round(((rawProgress.bytesTransferred ?? rawProgress.bytes_transferred ?? rawProgress.transferred ?? 0) / (rawProgress.totalBytes || rawProgress.total_bytes || rawProgress.total)) * 100))
       : 0,
   } : null;
-
-  // Calculate ETA for active transfer
-  const getEtaString = () => {
-    if (!currentProgress || !currentProgress.speedBps || currentProgress.speedBps === 0) {
-      return '';
-    }
-    const remainingBytes = (currentProgress.totalBytes || 0) - (currentProgress.bytesTransferred || 0);
-    if (remainingBytes <= 0) return t('transfers.finishing');
-    const seconds = Math.ceil(remainingBytes / currentProgress.speedBps);
-    if (seconds < 60) return t('transfers.secLeft', { sec: seconds });
-    return t('transfers.minLeft', { min: Math.ceil(seconds / 60) });
-  };
 
   return (
     <div className="w-full h-full bg-transparent text-[#F2F2F7] flex flex-col overflow-hidden select-none font-sans antialiased">
@@ -530,7 +519,7 @@ export default function ClassicNativeDesign(props: DesignProps) {
                       )}
                     </div>
                     <div className="text-[11px] text-[#8E8E93] leading-tight font-mono mt-0.5">
-                      {formatBytes(currentProgress.bytesTransferred)} из {formatBytes(currentProgress.totalBytes)} • {formatBytes(currentProgress.speedBps)}/s {getEtaString() && `• ${getEtaString()}`}
+                      {formatBytes(currentProgress.bytesTransferred)} из {formatBytes(currentProgress.totalBytes)} • <TransferRate progress={currentProgress} />
                     </div>
                   </div>
                 </div>
@@ -546,7 +535,7 @@ export default function ClassicNativeDesign(props: DesignProps) {
                     />
                   </div>
                   <span className="text-[11px] text-[#F2F2F7] font-mono w-9 text-right font-semibold">
-                    {Math.round(currentProgress.percent)}%
+                    {Math.floor(currentProgress.percent)}%
                   </span>
                   {currentProgress.direction === 'outgoing' && (
                     <button

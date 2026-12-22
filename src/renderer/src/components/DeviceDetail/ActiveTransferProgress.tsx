@@ -1,3 +1,4 @@
+import { TransferRate } from '../TransferRate';
 import React from 'react';
 import { CheckCircle2, ArrowDownCircle, ArrowUpCircle, X, RefreshCw } from 'lucide-react';
 import { formatBytes } from '../DeviceDetailView';
@@ -102,7 +103,7 @@ export const ActiveTransferProgress: React.FC<ActiveTransferProgressProps> = Rea
               ) : (
                 <>
                   <RefreshCw className="w-3 h-3 animate-spin text-cyan-400" />
-                  <span>{formatBytes(progress.speedBps)}/s</span>
+                  <TransferRate progress={progress} />
                 </>
               )}
             </span>

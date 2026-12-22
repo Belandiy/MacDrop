@@ -9,6 +9,8 @@ pub mod logger;
 pub mod mobile_web;
 pub mod net_utils;
 pub mod transfer;
+mod streaming;
+mod progress;
 pub mod tray;
 
 use std::sync::Arc;

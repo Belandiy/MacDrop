@@ -1,3 +1,4 @@
+import { TransferRate } from './TransferRate';
 import React from 'react';
 import { Wifi, ArrowDownCircle, ArrowUpCircle, CheckCircle2, RefreshCw } from 'lucide-react';
 import { useTranslation } from '../i18n';
@@ -14,6 +15,7 @@ interface StatusCardProps {
     bytesTransferred: number;
     totalBytes: number;
     speedBps: number;
+    completed?: boolean;
     direction: 'incoming' | 'outgoing';
   } | null;
   onOpenPairing: () => void;
@@ -35,7 +37,7 @@ export const StatusCard: React.FC<StatusCardProps> = ({
 }) => {
   const { t } = useTranslation();
   const percent = currentProgress && currentProgress.totalBytes > 0
-    ? Math.min(100, Math.round((currentProgress.bytesTransferred / currentProgress.totalBytes) * 100))
+    ? Math.min(currentProgress.completed === false ? 99 : 100, Math.round((currentProgress.bytesTransferred / currentProgress.totalBytes) * 100))
     : 0;
 
   return (
@@ -114,7 +116,7 @@ export const StatusCard: React.FC<StatusCardProps> = ({
             </span>
             <span className="flex items-center gap-1 text-zinc-300">
               <RefreshCw className="w-3 h-3 animate-spin text-blue-400" />
-              <span>{formatBytes(currentProgress.speedBps)}/s</span>
+              <TransferRate progress={currentProgress} />
             </span>
           </div>
         </div>

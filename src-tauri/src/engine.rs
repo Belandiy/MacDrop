@@ -9,8 +9,7 @@ use axum::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use crate::{progress::Progress, streaming};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +33,7 @@ pub struct TransferProgress {
     pub peer_name: String,
     #[serde(default)]
     pub percent: f64,
+    pub completed: Option<bool>,
     #[serde(default)]
     pub bytes_per_second: f64,
 }
@@ -62,6 +62,7 @@ impl TransferProgress {
             peer_device_id,
             peer_name,
             percent,
+            completed: Some(false),
             bytes_per_second: speed_bps,
         }
     }
@@ -109,6 +110,8 @@ pub struct DiscoveredPeer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileFileQueueItem {
+    #[serde(skip)]
+    pub archive: Option<Arc<tempfile::TempPath>>,
     pub filename: String,
     pub path: String,
     pub size: u64,
@@ -119,7 +122,7 @@ pub struct MobileFileQueueItem {
 pub struct EngineState {
     pub config: Arc<RwLock<AppConfig>>,
     pub logger: AppLogger,
-    pub current_progress: Arc<RwLock<Option<TransferProgress>>>,
+    pub active: crate::progress::Active,
     pub history: Arc<RwLock<Vec<HistoryEntry>>>,
     pub mobile_token: Arc<RwLock<String>>,
     pub mobile_queue: Arc<RwLock<Vec<MobileFileQueueItem>>>,
@@ -139,7 +142,7 @@ impl EngineState {
         Self {
             config: Arc::new(RwLock::new(config)),
             logger,
-            current_progress: Arc::new(RwLock::new(None)),
+            active: Default::default(),
             history: Arc::new(RwLock::new(Vec::new())),
             mobile_token: Arc::new(RwLock::new(token_hex)),
             mobile_queue: Arc::new(RwLock::new(Vec::new())),
@@ -213,7 +216,7 @@ impl EngineState {
 
     pub async fn get_status(&self) -> EngineStatus {
         let cfg = self.config.read().await;
-        let active = if self.current_progress.read().await.is_some() { 1 } else { 0 };
+        let active = self.active.lock().unwrap().len();
         let ips = crate::net_utils::get_local_network_ips();
         let local_ip = ips.first().cloned().unwrap_or_else(|| "127.0.0.1".to_string());
 
@@ -252,7 +255,7 @@ impl EngineState {
 
         EngineStatus {
             is_discoverable: true,
-            active_transfers: active,
+            active_transfers: active as u32,
             ip: local_ip,
             port: cfg.api_port,
             device_name: cfg.device_name.clone(),
@@ -647,6 +650,50 @@ pub fn chrono_like_now() -> String {
     format!("timestamp-{}", now)
 }
 
+fn internal_error(error: std::io::Error) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
+async fn receive_upload(
+    state: &EngineState,
+    headers: &HeaderMap,
+    body: Body,
+    target: &Path,
+    id: &str,
+    peer: &str,
+) -> Result<(PathBuf, u64), (StatusCode, String)> {
+    let expected = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let filename = target
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut progress = Progress::start(
+        state,
+        TransferProgress::new(
+            filename,
+            0,
+            expected.unwrap_or(0),
+            0.0,
+            "incoming".into(),
+            id.into(),
+            peer.into(),
+        ),
+    )
+    .await;
+    let receive = streaming::receive(body, target, expected, progress.count.clone());
+    let saved = progress
+        .track(receive)
+        .await
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
+        .map_err(internal_error)?;
+    progress.update(true);
+    Ok(saved)
+}
+
 async fn handle_upload(
     State(state): State<Arc<EngineState>>,
     headers: HeaderMap,
@@ -700,116 +747,15 @@ async fn handle_upload(
     let safe_target = get_safe_resolved_path(&target_folder, &rel_path, &filename)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "Недопустимый путь файла".to_string()))?;
 
-    let final_path = get_non_conflicting_path(safe_target);
-    if let Some(parent) = final_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let total_size = headers
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let start_time = std::time::Instant::now();
-    let mut last_emit = std::time::Instant::now();
-
-    // Initial incoming progress for UI
-    {
-        let mut prog = state.current_progress.write().await;
-        *prog = Some(TransferProgress::new(
-            filename.clone(),
-            0,
-            total_size,
-            0.0,
-            "incoming".to_string(),
-            sender_id.to_string(),
-            peer_name.clone(),
-        ));
-    }
-    if let Some(handle) = state.app_handle.read().await.as_ref() {
-        let prog = state.current_progress.read().await.clone();
-        let _ = handle.emit("progress-update", &prog);
-    }
-
-    // Stream body directly to disk
-    let mut file = File::create(&final_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create file: {}", e)))?;
-
-    let mut stream = body.into_data_stream();
-    let mut bytes_transferred: u64 = 0;
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            let _ = fs::remove_file(&final_path);
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Stream error: {}", e))
-        })?;
-
-        file.write_all(&chunk).map_err(|e| {
-            let _ = fs::remove_file(&final_path);
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Write error: {}", e))
-        })?;
-
-        bytes_transferred += chunk.len() as u64;
-
-        if last_emit.elapsed() >= std::time::Duration::from_millis(50) {
-            last_emit = std::time::Instant::now();
-            let elapsed_secs = start_time.elapsed().as_secs_f64().max(0.001);
-            let speed = bytes_transferred as f64 / elapsed_secs;
-            {
-                let mut prog = state.current_progress.write().await;
-                *prog = Some(TransferProgress::new(
-                    filename.clone(),
-                    bytes_transferred,
-                    total_size,
-                    speed,
-                    "incoming".to_string(),
-                    sender_id.to_string(),
-                    peer_name.clone(),
-                ));
-            }
-            if let Some(handle) = state.app_handle.read().await.as_ref() {
-                let prog = state.current_progress.read().await.clone();
-                let _ = handle.emit("progress-update", &prog);
-            }
-        }
-    }
+    let (final_path, bytes_transferred) = receive_upload(
+        &state, &headers, body, &safe_target, sender_id, &peer_name
+    ).await?;
 
     let actual_name = final_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&filename)
         .to_string();
-
-    // 100% completion progress
-    {
-        let mut prog = state.current_progress.write().await;
-        *prog = Some(TransferProgress::new(
-            actual_name.clone(),
-            bytes_transferred,
-            bytes_transferred.max(total_size),
-            0.0,
-            "incoming".to_string(),
-            sender_id.to_string(),
-            peer_name.clone(),
-        ));
-    }
-    if let Some(handle) = state.app_handle.read().await.as_ref() {
-        let prog = state.current_progress.read().await.clone();
-        let _ = handle.emit("progress-update", &prog);
-    }
-
-    // Keep completed state visible for 600ms so the user perceives the success
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-
-    // Clear progress
-    {
-        let mut prog = state.current_progress.write().await;
-        *prog = None;
-    }
-    if let Some(handle) = state.app_handle.read().await.as_ref() {
-        let _ = handle.emit("progress-update", &None::<TransferProgress>);
-    }
 
     // Add to history
     let now = SystemTime::now()
@@ -972,26 +918,9 @@ async fn handle_mobile_upload(
     let safe_target = get_safe_resolved_path(&target_folder, "", &filename)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "Недопустимое имя файла".to_string()))?;
 
-    let final_path = get_non_conflicting_path(safe_target);
-    let mut file = File::create(&final_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("File create error: {}", e)))?;
-
-    let mut stream = body.into_data_stream();
-    let mut bytes_transferred: u64 = 0;
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            let _ = fs::remove_file(&final_path);
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Stream error: {}", e))
-        })?;
-
-        file.write_all(&chunk).map_err(|e| {
-            let _ = fs::remove_file(&final_path);
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Write error: {}", e))
-        })?;
-
-        bytes_transferred += chunk.len() as u64;
-    }
+    let (final_path, bytes_transferred) = receive_upload(
+        &state, &headers, body, &safe_target, "mobile-web", "Телефон (Web Drop)"
+    ).await?;
 
     let actual_name = final_path
         .file_name()
@@ -1066,8 +995,8 @@ async fn handle_mobile_download(
 ) -> Result<Response, (StatusCode, String)> {
     let current_token = state.mobile_token.read().await.clone();
     let token_header = headers.get("x-mobile-token").and_then(|v| v.to_str().ok());
-    let is_authorized = query.token.as_deref() == Some(&current_token)
-        || token_header == Some(&current_token);
+    let is_authorized =
+        query.token.as_deref() == Some(&current_token) || token_header == Some(&current_token);
 
     if !is_authorized {
         return Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()));
@@ -1085,24 +1014,72 @@ async fn handle_mobile_download(
             return Err((StatusCode::NOT_FOUND, "Файл не найден".to_string()));
         }
 
-        let (content, dl_filename) = if path.is_dir() {
-            let folder_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("folder");
-            let temp_zip = std::env::temp_dir().join(format!("{}_{}.zip", folder_name, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()));
-            crate::transfer::zip_directory(&path, &temp_zip)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Zip error: {}", e)))?;
-            let data = fs::read(&temp_zip)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Read error: {}", e)))?;
-            let _ = fs::remove_file(&temp_zip);
-            (data, format!("{}.zip", folder_name))
+        let queued_archive = entry.archive.clone();
+        drop(queue);
+        let mut dl_filename = decoded.clone();
+        let directory = path.is_dir();
+        if directory {
+            dl_filename.push_str(".zip");
+        }
+        let mut progress = Progress::start(
+            &state,
+            TransferProgress::new(
+                dl_filename.clone(),
+                0,
+                0,
+                0.0,
+                "outgoing".into(),
+                "mobile-web".into(),
+                "Телефон (Web Drop)".into(),
+            ),
+        )
+        .await;
+        let archive = if directory {
+            Some(
+                streaming::archive(path.clone(), (*progress.cancel).clone())
+                    .await
+                    .map_err(internal_error)?,
+            )
         } else {
-            let data = fs::read(&path)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Read error: {}", e)))?;
-            (data, decoded.clone())
+            None
         };
-
-        let body = Body::from(content);
+        let src = archive.as_deref().unwrap_or(&path);
+        let size = tokio::fs::metadata(src)
+            .await
+            .map_err(internal_error)?
+            .len();
+        progress.set_total(size);
+        progress.reset();
+        if size == 0 {
+            progress.update(true);
+        }
+        let stop = progress.cancel.clone();
+        let stream = streaming::source(src, size, progress.count.clone())
+            .await
+            .map_err(internal_error)?;
+        let mut last = std::time::Instant::now();
+        let body = Body::from_stream(
+            stream
+                .inspect(move |chunk| {
+                    let _keep_archive = (&archive, &queued_archive);
+                    if chunk.is_ok() {
+                        let done =
+                            progress.count.load(std::sync::atomic::Ordering::Relaxed) == size;
+                        if done || last.elapsed().as_millis() >= 200 {
+                            progress.update(done);
+                            last = std::time::Instant::now();
+                        }
+                    }
+                })
+                .take_until(async move { stop.cancelled().await }),
+        );
         let mut res = Response::new(body);
-        let cd_header = format!("attachment; filename=\"{}\"", dl_filename.replace('"', "\\\""));
+        res.headers_mut()
+            .insert(header::CONTENT_LENGTH, size.into());
+        let cd_header = format!(
+            "attachment; filename=\"{}\"",
+            dl_filename.replace('"', "\\\"")
+        );
         if let Ok(val) = cd_header.parse() {
             res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
         }
@@ -1112,7 +1089,10 @@ async fn handle_mobile_download(
         );
         Ok(res)
     } else {
-        Err((StatusCode::NOT_FOUND, "Файл не в очереди мобильной раздачи".to_string()))
+        Err((
+            StatusCode::NOT_FOUND,
+            "Файл не в очереди мобильной раздачи".to_string(),
+        ))
     }
 }
 
@@ -1183,6 +1163,7 @@ pub async fn start_http_server(state: Arc<EngineState>) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
 
     #[test]
@@ -1272,5 +1253,178 @@ mod tests {
         let status_reset = state.get_status().await;
         assert!(status_reset.paired_devices.iter().all(|d| d.id != "mobile-web"));
     }
-}
 
+    fn transfer_state(dir: &Path) -> Arc<EngineState> {
+        let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+            "deviceId":"sender", "deviceName":"test", "targetFolder":dir,
+            "notifications":false, "autoStart":false, "apiKey":"test", "apiPort":52520,
+            "pairedDevices":[{"id":"sender","originalName":"test","customName":"test",
+                "ip":"127.0.0.1","port":52520,"pairedAt":"","lastSeen":0}]
+        }))
+        .unwrap();
+        Arc::new(EngineState::new(cfg, AppLogger::new()))
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let stream = futures_util::stream::once(async move {
+            ready.send(()).unwrap();
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"partial"))
+        })
+        .chain(futures_util::stream::pending());
+        let target = dir.path().join("pending");
+        let receiver = state.clone();
+        let task = tokio::spawn(async move {
+            receive_upload(
+                &receiver,
+                &HeaderMap::new(),
+                Body::from_stream(stream),
+                &target,
+                "peer",
+                "test",
+            )
+            .await
+        });
+        started.await.unwrap();
+        state.active.lock().unwrap().last().unwrap().cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err((StatusCode::CONFLICT, _))));
+        assert!(state.active.lock().unwrap().is_empty());
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_auth_and_mobile_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        state.config.write().await.paired_devices[0].auth_token = Some("secret".into());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-device-id", "sender".parse().unwrap());
+        headers.insert("x-filename", "sample.bin".parse().unwrap());
+        let denied = handle_upload(State(state.clone()), headers.clone(), Body::from("bad")).await;
+        assert!(matches!(denied, Err((StatusCode::UNAUTHORIZED, _))));
+        let mobile = |headers| {
+            handle_mobile_upload(
+                State(state.clone()),
+                headers,
+                Query(MobileQuery { token: None }),
+                Body::from("phone"),
+            )
+        };
+        assert!(matches!(
+            mobile(headers.clone()).await,
+            Err((StatusCode::UNAUTHORIZED, _))
+        ));
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+        headers.insert(
+            "x-mobile-token",
+            state.mobile_token.read().await.parse().unwrap(),
+        );
+        let _ = mobile(headers.clone()).await.unwrap();
+        let path = dir.path().join("sample.bin");
+        assert_eq!(fs::read(&path).unwrap(), b"phone");
+        crate::transfer::execute_peer_transfer(
+            state.clone(),
+            vec![path.to_string_lossy().into_owned()],
+            Some("mobile-web".into()),
+        )
+        .await
+        .unwrap();
+        let response = handle_mobile_download(
+            State(state.clone()),
+            headers,
+            Query(MobileQuery { token: None }),
+            AxumPath("sample.bin".into()),
+        )
+        .await
+        .unwrap();
+        let data = axum::body::to_bytes(response.into_body(), 10)
+            .await
+            .unwrap();
+        assert_eq!(&data[..], b"phone");
+        assert!(state.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallback_reopens_source_and_cancel_stops_retry() {
+        use crate::transfer::send_with_fallback;
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alternate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = primary.local_addr().unwrap().port();
+        let alt = alternate.local_addr().unwrap().port();
+        state.discovered_peers.write().await.insert(
+            "peer".into(),
+            DiscoveredPeer {
+                id: "peer".into(),
+                name: "peer".into(),
+                device_id: "peer".into(),
+                device_name: "peer".into(),
+                ip: "127.0.0.1".into(),
+                port,
+                last_seen: 0,
+                platform: None,
+                is_paired: false,
+            },
+        );
+        let failed = Arc::new(tokio::sync::Semaphore::new(0));
+        let signal = failed.clone();
+        let reject = Router::new().route(
+            "/api/upload",
+            post(move |body: Body| {
+                let signal = signal.clone();
+                async move {
+                    let mut stream = body.into_data_stream();
+                    while let Some(chunk) = stream.next().await {
+                        chunk.unwrap();
+                    }
+                    signal.add_permits(1);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let accept = Router::new()
+            .route("/api/upload", post(handle_upload))
+            .with_state(state.clone());
+        let a = tokio::spawn(async move { axum::serve(primary, reject).await.unwrap() });
+        let b = tokio::spawn(async move { axum::serve(alternate, accept).await.unwrap() });
+        let path = dir.path().join("файл.bin");
+        let data = vec![17; 600_001];
+        fs::write(&path, &data).unwrap();
+        let send = || {
+            send_with_fallback(
+                state.clone(),
+                vec![path.to_string_lossy().into_owned()],
+                Some("peer".into()),
+                move |_| alt,
+            )
+        };
+        send().await.unwrap();
+        assert_eq!(fs::read(dir.path().join("файл (1).bin")).unwrap(), data);
+        assert_eq!(failed.available_permits(), 2);
+        failed.acquire_many(2).await.unwrap().forget();
+        let pending = tokio::spawn(send());
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(3), failed.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        permit.forget();
+        state.active.lock().unwrap().last().unwrap().cancel();
+        assert!(pending.await.unwrap().is_err());
+        assert_eq!(
+            state.history.read().await.last().unwrap().status,
+            "cancelled"
+        );
+        assert!(state.active.lock().unwrap().is_empty());
+        assert_eq!(failed.available_permits(), 0);
+        a.abort();
+        b.abort();
+    }
+}

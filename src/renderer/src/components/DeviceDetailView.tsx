@@ -92,7 +92,7 @@ export const DeviceDetailView: React.FC<DeviceDetailViewProps> = ({
     : isBatch && progress?.batchTotalBytes && progress.batchTotalBytes > 0
     ? Math.min(100, Math.round(((progress.batchBytesTransferred || 0) / progress.batchTotalBytes) * 100))
     : progress && progress.totalBytes > 0
-    ? Math.min(100, Math.round((progress.bytesTransferred / progress.totalBytes) * 100))
+    ? Math.min(progress.completed === false ? 99 : 100, Math.round((progress.bytesTransferred / progress.totalBytes) * 100))
     : 0;
 
   const [isEditingName, setIsEditingName] = useState(false);

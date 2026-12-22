@@ -1,3 +1,4 @@
+import { TransferRate } from './TransferRate';
 import React from 'react';
 import {
   Laptop,
@@ -140,7 +141,7 @@ const ActiveTransferProgress: React.FC<ActiveTransferProgressProps> = React.memo
     : isBatch && progress?.batchTotalBytes && progress.batchTotalBytes > 0
     ? Math.min(100, Math.round(((progress.batchBytesTransferred || 0) / progress.batchTotalBytes) * 100))
     : progress && progress.totalBytes > 0
-    ? Math.min(100, Math.round((progress.bytesTransferred / progress.totalBytes) * 100))
+    ? Math.min(progress.completed === false ? 99 : 100, Math.round((progress.bytesTransferred / progress.totalBytes) * 100))
     : 0;
 
   return (
@@ -226,7 +227,7 @@ const ActiveTransferProgress: React.FC<ActiveTransferProgressProps> = React.memo
               ) : (
                 <>
                   <RefreshCw className="w-3 h-3 animate-spin text-cyan-400" />
-                  <span>{formatBytes(progress.speedBps)}/s</span>
+                  <TransferRate progress={progress} />
                 </>
               )}
             </span>

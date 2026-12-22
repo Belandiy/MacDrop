@@ -5,6 +5,7 @@ export interface ProgressData {
   bytesTransferred: number;
   totalBytes: number;
   speedBps: number;
+  completed?: boolean;
   direction: 'incoming' | 'outgoing';
   peerDeviceId?: string;
   peerName?: string;
@@ -34,6 +35,12 @@ export function useSmoothProgress(
       setIsCompleted(false);
     } else {
       if (activeProgress && isVisible) {
+        if (activeProgress.completed === false) {
+          setIsVisible(false);
+          setActiveProgress(null);
+          setIsCompleted(false);
+          return;
+        }
         setIsCompleted(true);
         if (timerRef.current) {
           clearTimeout(timerRef.current);

@@ -1,85 +1,61 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use crate::engine::{EngineState, HistoryEntry, TransferProgress};
+use crate::{progress::Progress, streaming};
+use futures_util::StreamExt;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
-use zip::write::SimpleFileOptions;
-use zip::ZipWriter;
-
-use crate::engine::{EngineState, HistoryEntry, TransferProgress};
-
-pub fn zip_directory(src_dir: &Path, dst_file: &Path) -> Result<u64, String> {
-    let file = File::create(dst_file).map_err(|e| format!("Failed to create zip: {}", e))?;
-    let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o755);
-
-    let mut buffer = Vec::new();
-
-    fn add_dir_to_zip(
-        dir: &Path,
-        prefix: &Path,
-        zip: &mut ZipWriter<File>,
-        options: SimpleFileOptions,
-        buffer: &mut Vec<u8>,
-    ) -> Result<(), String> {
-        let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            let name = path.strip_prefix(prefix).map_err(|e| e.to_string())?;
-
-            if path.is_file() {
-                let name_str = name.to_string_lossy().to_string();
-                zip.start_file(name_str, options).map_err(|e| e.to_string())?;
-                let mut f = File::open(&path).map_err(|e| e.to_string())?;
-                buffer.clear();
-                f.read_to_end(buffer).map_err(|e| e.to_string())?;
-                zip.write_all(buffer).map_err(|e| e.to_string())?;
-            } else if path.is_dir() {
-                let name_str = format!("{}/", name.to_string_lossy());
-                zip.add_directory(name_str, options).map_err(|e| e.to_string())?;
-                add_dir_to_zip(&path, prefix, zip, options, buffer)?;
-            }
-        }
-        Ok(())
-    }
-
-    add_dir_to_zip(src_dir, src_dir, &mut zip, options, &mut buffer)?;
-    zip.finish().map_err(|e| e.to_string())?;
-
-    let meta = fs::metadata(dst_file).map_err(|e| e.to_string())?;
-    Ok(meta.len())
-}
 
 pub async fn execute_peer_transfer(
     state: Arc<EngineState>,
     file_paths: Vec<String>,
     target_device_id: Option<String>,
 ) -> Result<bool, String> {
+    send_with_fallback(state, file_paths, target_device_id, |port| {
+        if port == 52520 { 8384 } else { 52520 }
+    })
+    .await
+}
+
+pub(crate) async fn send_with_fallback(
+    state: Arc<EngineState>,
+    file_paths: Vec<String>,
+    target_device_id: Option<String>,
+    fallback: impl FnOnce(u16) -> u16,
+) -> Result<bool, String> {
     if target_device_id.as_deref() == Some("mobile-web") {
         for path_str in file_paths {
             let path = PathBuf::from(&path_str);
-            if !path.exists() {
-                continue;
-            }
-
-            let is_dir = path.is_dir();
-            let (send_path, send_filename) = if is_dir {
-                let folder_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("folder");
-                let temp_zip = std::env::temp_dir().join(format!("{}_{}.zip", folder_name, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()));
-                zip_directory(&path, &temp_zip)?;
-                let zip_name = format!("{}.zip", folder_name);
-                (temp_zip, zip_name)
+            let mut send_filename = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let archive = if path.is_dir() {
+                send_filename.push_str(".zip");
+                let progress = Progress::start(
+                    &state,
+                    TransferProgress::new(
+                        send_filename.clone(),
+                        0,
+                        0,
+                        0.0,
+                        "outgoing".into(),
+                        "mobile-web".into(),
+                        "Телефон (Web Drop)".into(),
+                    ),
+                )
+                .await;
+                Some(Arc::new(
+                    streaming::archive(path.clone(), (*progress.cancel).clone())
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ))
             } else {
-                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-                (path.clone(), name)
+                None
             };
-
-            let file_meta = fs::metadata(&send_path).map_err(|e| e.to_string())?;
-            let total_size = file_meta.len();
+            let send_path = archive.as_ref().map(|p| p.to_path_buf()).unwrap_or(path);
+            let total_size = fs::metadata(&send_path).map_err(|e| e.to_string())?.len();
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -89,31 +65,17 @@ pub async fn execute_peer_transfer(
             // Add to mobile queue for immediate download from phone
             {
                 let mut queue = state.mobile_queue.write().await;
-                queue.insert(0, crate::engine::MobileFileQueueItem {
-                    filename: send_filename.clone(),
-                    path: send_path.to_string_lossy().to_string(),
-                    size: total_size,
-                    mtime_ms: now,
-                });
-            }
-
-            // Simulate progress update for UI feedback
-            {
-                let mut prog = state.current_progress.write().await;
-                *prog = Some(TransferProgress::new(
-                    send_filename.clone(),
-                    total_size,
-                    total_size,
-                    total_size as f64,
-                    "outgoing".to_string(),
-                    "mobile-web".to_string(),
-                    "Телефон (Web Drop)".to_string(),
-                ));
-            }
-
-            if let Some(handle) = state.app_handle.read().await.as_ref() {
-                let prog = state.current_progress.read().await.clone();
-                let _ = handle.emit("progress-update", &prog);
+                queue.retain(|i| i.filename != send_filename);
+                queue.insert(
+                    0,
+                    crate::engine::MobileFileQueueItem {
+                        archive,
+                        filename: send_filename.clone(),
+                        path: send_path.to_string_lossy().to_string(),
+                        size: total_size,
+                        mtime_ms: now,
+                    },
+                );
             }
 
             // Record in history
@@ -130,32 +92,21 @@ pub async fn execute_peer_transfer(
 
             state.history.write().await.push(entry);
             state.mark_mobile_activity().await;
-
-            // Clear progress after brief feedback
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            {
-                let mut prog = state.current_progress.write().await;
-                *prog = None;
-            }
-            if let Some(handle) = state.app_handle.read().await.as_ref() {
-                let _ = handle.emit("progress-update", &None::<TransferProgress>);
-            }
         }
-
         state.emit_status_changed().await;
         return Ok(true);
     }
-fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
-    let mut parts = vec![e.to_string()];
-    let mut curr = e.source();
-    while let Some(src) = curr {
-        parts.push(src.to_string());
-        curr = src.source();
+    fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+        let mut parts = vec![e.to_string()];
+        let mut curr = e.source();
+        while let Some(src) = curr {
+            parts.push(src.to_string());
+            curr = src.source();
+        }
+        parts.join(" -> ")
     }
-    parts.join(" -> ")
-}
 
-    let (target_ip, target_port, auth_token, peer_name, peer_id, remote_ip, remote_port) = {
+    let (target_ip, mut target_port, auth_token, peer_name, peer_id, remote_ip, remote_port) = {
         let cfg = state.config.read().await;
         let discovered = state.discovered_peers.read().await;
 
@@ -167,9 +118,25 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
                 } else {
                     (paired.ip.clone(), paired.port)
                 };
-                (ip, port, paired.auth_token.clone(), paired.custom_name.clone(), paired.id.clone(), paired.remote_ip.clone(), paired.remote_port)
+                (
+                    ip,
+                    port,
+                    paired.auth_token.clone(),
+                    paired.custom_name.clone(),
+                    paired.id.clone(),
+                    paired.remote_ip.clone(),
+                    paired.remote_port,
+                )
             } else if let Some(peer) = discovered.get(tid) {
-                (peer.ip.clone(), peer.port, None, peer.name.clone(), peer.id.clone(), None, None)
+                (
+                    peer.ip.clone(),
+                    peer.port,
+                    None,
+                    peer.name.clone(),
+                    peer.id.clone(),
+                    None,
+                    None,
+                )
             } else {
                 return Err("Целевое устройство не найдено".to_string());
             }
@@ -179,16 +146,25 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
             } else {
                 (first_paired.ip.clone(), first_paired.port)
             };
-            (ip, port, first_paired.auth_token.clone(), first_paired.custom_name.clone(), first_paired.id.clone(), first_paired.remote_ip.clone(), first_paired.remote_port)
+            (
+                ip,
+                port,
+                first_paired.auth_token.clone(),
+                first_paired.custom_name.clone(),
+                first_paired.id.clone(),
+                first_paired.remote_ip.clone(),
+                first_paired.remote_port,
+            )
         } else {
             return Err("Нет подключенных устройств для передачи".to_string());
         }
     };
 
+    let mut alt_port = fallback(target_port);
     let client = reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(3600))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -199,49 +175,43 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
 
     for path_str in file_paths {
         let path = PathBuf::from(&path_str);
-        if !path.exists() {
-            continue;
+        let mut send_filename = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let folder = path.is_dir();
+        if folder {
+            send_filename.push_str(".zip");
         }
-
-        let is_dir = path.is_dir();
-        let (send_path, send_filename, is_temp) = if is_dir {
-            let folder_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("folder");
-            let temp_zip = std::env::temp_dir().join(format!("{}_{}.zip", folder_name, SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()));
-            zip_directory(&path, &temp_zip)?;
-            let zip_name = format!("{}.zip", folder_name);
-            (temp_zip, zip_name, true)
-        } else {
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-            (path.clone(), name, false)
-        };
-
-        let file_meta = fs::metadata(&send_path).map_err(|e| e.to_string())?;
-        let total_size = file_meta.len();
-
-        let mut file = File::open(&send_path).map_err(|e| e.to_string())?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).map_err(|e| e.to_string())?;
-
-        // Update initial progress
-        {
-            let mut prog = state.current_progress.write().await;
-            *prog = Some(TransferProgress::new(
+        let mut progress = Progress::start(
+            &state,
+            TransferProgress::new(
                 send_filename.clone(),
                 0,
-                total_size,
+                0,
                 0.0,
-                "outgoing".to_string(),
+                "outgoing".into(),
                 peer_id.clone(),
                 peer_name.clone(),
-            ));
-        }
-
-        if let Some(handle) = state.app_handle.read().await.as_ref() {
-            let prog = state.current_progress.read().await.clone();
-            let _ = handle.emit("progress-update", &prog);
-        }
-
-        let alt_port = if target_port == 52520 { 8384 } else { 52520 };
+            ),
+        )
+        .await;
+        let archive = if folder {
+            Some(
+                streaming::archive(path.clone(), (*progress.cancel).clone())
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let send_path = archive.as_deref().unwrap_or(&path);
+        let total_size = tokio::fs::metadata(send_path)
+            .await
+            .map_err(|e| e.to_string())?
+            .len();
+        progress.set_total(total_size);
 
         // Progressive retry attempts across all candidate endpoints:
         // (ip, port, delay_before_attempt_ms, label)
@@ -260,13 +230,19 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
         let mut upload_success = false;
         let mut last_err_desc = String::new();
 
-        for (attempt_idx, (curr_ip, curr_port, delay_ms, label)) in attempts.into_iter().enumerate() {
+        for (attempt_idx, (curr_ip, curr_port, delay_ms, label)) in attempts.into_iter().enumerate()
+        {
             if delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                tokio::select! {
+                    _ = progress.cancel.cancelled() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                }
             }
 
             // Check if peer announced a newer live IP while we were retrying
-            let effective_ip = {
+            let effective_ip = if label == "remote_ip" {
+                curr_ip
+            } else {
                 let discovered = state.discovered_peers.read().await;
                 if let Some(disc) = discovered.get(&peer_id) {
                     disc.ip.clone()
@@ -276,24 +252,54 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
             };
 
             let url = format!("http://{}:{}/api/upload", effective_ip, curr_port);
+            progress.reset();
+            let stream =
+                match streaming::source(send_path, total_size, progress.count.clone()).await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        last_err_desc = e.to_string();
+                        break;
+                    }
+                };
+            let stop = progress.cancel.clone();
+            let stream = stream.take_until(async move { stop.cancelled().await });
             let mut req = client
                 .post(&url)
                 .header("x-device-id", &our_device_id)
                 .header("x-filename", urlencoding::encode(&send_filename).as_ref())
-                .body(buffer.clone());
+                .header("content-length", total_size)
+                .body(reqwest::Body::wrap_stream(stream));
 
             if let Some(ref tok) = auth_token {
                 req = req.header("x-auth-token", tok);
             }
 
-            match req.send().await {
+            let response = match progress.track(req.send()).await {
+                Ok(response) => response,
+                Err(error) => {
+                    last_err_desc = error.to_string();
+                    if progress.cancel.is_cancelled() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            match response {
                 Ok(resp) => {
                     let st = resp.status();
-                    if st.is_success() {
+                    if st.is_success()
+                        && progress.count.load(std::sync::atomic::Ordering::Relaxed) == total_size
+                    {
                         upload_success = true;
+                        if curr_port == alt_port {
+                            std::mem::swap(&mut target_port, &mut alt_port);
+                        }
                         state.logger.info(
                             "Transfer",
-                            &format!("File \"{}\" sent successfully to {}:{} ({})", send_filename, effective_ip, curr_port, label),
+                            &format!(
+                                "File \"{}\" sent successfully to {}:{} ({})",
+                                send_filename, effective_ip, curr_port, label
+                            ),
                             Some(format!("Target: {}:{}", effective_ip, curr_port)),
                         );
 
@@ -308,63 +314,58 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
                         }
                         break;
                     } else {
-                        let err_body = resp.text().await.unwrap_or_default();
-                        last_err_desc = format!("HTTP {} ({})", st, err_body);
+                        last_err_desc = format!("HTTP {}", st);
+                        if st.is_client_error() && st.as_u16() != 404 {
+                            break;
+                        }
                         state.logger.warn(
                             "Transfer",
-                            &format!("Upload attempt #{} ({}) to {}:{} rejected: {}", attempt_idx + 1, label, effective_ip, curr_port, last_err_desc),
+                            &format!(
+                                "Upload attempt #{} ({}) to {}:{} rejected: {}",
+                                attempt_idx + 1,
+                                label,
+                                effective_ip,
+                                curr_port,
+                                last_err_desc
+                            ),
                             Some(format!("Target: {}:{}", effective_ip, curr_port)),
                         );
                     }
                 }
                 Err(e) => {
                     last_err_desc = format_error_chain(&e);
+                    if e.is_body() || e.is_builder() {
+                        break;
+                    }
                     state.logger.warn(
                         "Transfer",
-                        &format!("Upload attempt #{} ({}) to {}:{} failed: {}", attempt_idx + 1, label, effective_ip, curr_port, last_err_desc),
+                        &format!(
+                            "Upload attempt #{} ({}) to {}:{} failed: {}",
+                            attempt_idx + 1,
+                            label,
+                            effective_ip,
+                            curr_port,
+                            last_err_desc
+                        ),
                         Some(format!("Target: {}:{}", effective_ip, curr_port)),
                     );
                 }
             }
         }
 
-        if is_temp {
-            let _ = fs::remove_file(&send_path);
-        }
-
         let success = upload_success;
-        if !success {
-            state.logger.error(
-                "Transfer",
-                &format!("Failed to send file \"{}\": {}", send_filename, last_err_desc),
-                Some(format!("Target: {}:{}", target_ip, target_port)),
-            );
-        }
-
+        let cancelled = !success && progress.cancel.is_cancelled();
         if success {
-            {
-                let mut prog = state.current_progress.write().await;
-                *prog = Some(TransferProgress::new(
-                    send_filename.clone(),
-                    total_size,
-                    total_size,
-                    0.0,
-                    "outgoing".to_string(),
-                    peer_id.clone(),
-                    peer_name.clone(),
-                ));
-            }
-            if let Some(handle) = state.app_handle.read().await.as_ref() {
-                let prog = state.current_progress.read().await.clone();
-                let _ = handle.emit("progress-update", &prog);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            progress.update(true);
         }
-
+        if cancelled {
+            last_err_desc = "Transfer cancelled".into();
+        }
+        drop(progress);
         // Show native notification if enabled in settings
         {
             let cfg = state.config.read().await;
-            if cfg.notifications {
+            if cfg.notifications && !cancelled {
                 if success {
                     crate::engine::show_desktop_notification(
                         "MacDrop: Файл отправлен",
@@ -373,20 +374,13 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
                 } else {
                     crate::engine::show_desktop_notification(
                         "MacDrop: Ошибка передачи",
-                        &format!("Не удалось отправить \"{}\" на {}. Проверьте, что приложение включено.", send_filename, peer_name),
+                        &format!(
+                            "Не удалось отправить \"{}\" на {}. Проверьте, что приложение включено.",
+                            send_filename, peer_name
+                        ),
                     );
                 }
             }
-        }
-
-        // Clear progress
-        {
-            let mut prog = state.current_progress.write().await;
-            *prog = None;
-        }
-
-        if let Some(handle) = state.app_handle.read().await.as_ref() {
-            let _ = handle.emit("progress-update", &None::<TransferProgress>);
         }
 
         let now = SystemTime::now()
@@ -400,7 +394,13 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
             size: total_size,
             timestamp: now,
             direction: "outgoing".to_string(),
-            status: if success { "completed".to_string() } else { "failed".to_string() },
+            status: if cancelled {
+                "cancelled".into()
+            } else if success {
+                "completed".to_string()
+            } else {
+                "failed".to_string()
+            },
             peer_device_id: peer_id.clone(),
             peer_name: peer_name.clone(),
         };
@@ -408,39 +408,16 @@ fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
         state.history.write().await.push(entry);
         state.emit_status_changed().await;
 
-        if is_temp {
-            let _ = fs::remove_file(&send_path);
+        if !success {
+            return Err(last_err_desc);
         }
     }
-
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_zip_directory() {
-        let temp_base = std::env::temp_dir().join("macdrop_test_zip_src");
-        let _ = fs::create_dir_all(&temp_base);
-        let sub = temp_base.join("nested");
-        let _ = fs::create_dir_all(&sub);
-
-        fs::write(temp_base.join("hello.txt"), b"Hello World").expect("write");
-        fs::write(sub.join("nested.txt"), b"Nested content").expect("write");
-
-        let zip_out = std::env::temp_dir().join("macdrop_test_out.zip");
-        let res = zip_directory(&temp_base, &zip_out);
-        assert!(res.is_ok());
-        let size = res.unwrap();
-        assert!(size > 0);
-        assert!(zip_out.exists());
-
-        // Clean up
-        let _ = fs::remove_dir_all(&temp_base);
-        let _ = fs::remove_file(&zip_out);
-    }
 
     #[tokio::test]
     async fn test_transfer_to_mobile_web() {
@@ -470,7 +447,8 @@ mod tests {
             state.clone(),
             vec![test_file.to_string_lossy().to_string()],
             Some("mobile-web".to_string()),
-        ).await;
+        )
+        .await;
 
         assert!(res.is_ok());
         assert!(res.unwrap());
@@ -490,4 +468,3 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
-
