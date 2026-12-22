@@ -1,6 +1,7 @@
 use crate::engine::{EngineState, HistoryEntry, TransferProgress};
 use crate::{progress::Progress, streaming};
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,7 +24,9 @@ pub(crate) async fn send_with_fallback(
     target_device_id: Option<String>,
     fallback: impl FnOnce(u16) -> u16,
 ) -> Result<bool, String> {
+    let _permit = state.outbound.acquire().await.map_err(|e| e.to_string())?;
     if target_device_id.as_deref() == Some("mobile-web") {
+        state.mobile_token().await;
         for path_str in file_paths {
             let path = PathBuf::from(&path_str);
             let mut send_filename = path
@@ -160,6 +163,14 @@ pub(crate) async fn send_with_fallback(
         }
     };
 
+    let certificate = state
+        .config
+        .read()
+        .await
+        .paired_devices
+        .iter()
+        .find(|p| p.id == peer_id)
+        .and_then(|p| p.tls_certificate.clone());
     let mut alt_port = fallback(target_port);
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -227,6 +238,8 @@ pub(crate) async fn send_with_fallback(
         }
         attempts.push((target_ip.clone(), target_port, 1000u64, "primary_final"));
 
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let mut previous_digest: Option<String> = None;
         let mut upload_success = false;
         let mut last_err_desc = String::new();
 
@@ -251,7 +264,20 @@ pub(crate) async fn send_with_fallback(
                 }
             };
 
-            let url = format!("http://{}:{}/api/upload", effective_ip, curr_port);
+            let (client, url) = if let Some(cert) = &certificate {
+                if label == "alt_port" {
+                    continue;
+                }
+                (
+                    crate::secure::client(&effective_ip, cert)?,
+                    crate::secure::endpoint("upload"),
+                )
+            } else {
+                (
+                    client.clone(),
+                    format!("http://{}:{}/api/upload", effective_ip, curr_port),
+                )
+            };
             progress.reset();
             let stream =
                 match streaming::source(send_path, total_size, progress.count.clone()).await {
@@ -262,10 +288,19 @@ pub(crate) async fn send_with_fallback(
                     }
                 };
             let stop = progress.cancel.clone();
-            let stream = stream.take_until(async move { stop.cancelled().await });
+            let hash = Arc::new(std::sync::Mutex::new(Sha256::new()));
+            let writer = hash.clone();
+            let stream = stream
+                .inspect(move |chunk| {
+                    if let Ok(bytes) = chunk {
+                        writer.lock().unwrap().update(bytes);
+                    }
+                })
+                .take_until(async move { stop.cancelled().await });
             let mut req = client
                 .post(&url)
                 .header("x-device-id", &our_device_id)
+                .header("x-transfer-id", &transfer_id)
                 .header("x-filename", urlencoding::encode(&send_filename).as_ref())
                 .header("content-length", total_size)
                 .body(reqwest::Body::wrap_stream(stream));
@@ -274,12 +309,18 @@ pub(crate) async fn send_with_fallback(
                 req = req.header("x-auth-token", tok);
             }
 
-            let response = match progress.track(req.send()).await {
+            let outcome = progress.track(req.send()).await;
+            let full = progress.count.load(std::sync::atomic::Ordering::Relaxed) == total_size;
+            let current = full.then(|| format!("{:x}", hash.lock().unwrap().clone().finalize()));
+            let response = match outcome {
                 Ok(response) => response,
                 Err(error) => {
                     last_err_desc = error.to_string();
                     if progress.cancel.is_cancelled() {
                         break;
+                    }
+                    if current.is_some() {
+                        previous_digest = current;
                     }
                     continue;
                 }
@@ -287,9 +328,32 @@ pub(crate) async fn send_with_fallback(
             match response {
                 Ok(resp) => {
                     let st = resp.status();
-                    if st.is_success()
-                        && progress.count.load(std::sync::atomic::Ordering::Relaxed) == total_size
-                    {
+                    let replay = resp
+                        .headers()
+                        .get("x-macdrop-replay")
+                        .is_some_and(|v| v == "1");
+                    let remote = resp
+                        .headers()
+                        .get("x-content-sha256")
+                        .and_then(|v| v.to_str().ok());
+                    let local = if replay {
+                        previous_digest.as_deref()
+                    } else {
+                        current.as_deref()
+                    };
+                    if st.is_success() {
+                        if local.is_none()
+                            || ((certificate.is_some() || remote.is_some() || replay)
+                                && remote != local)
+                        {
+                            last_err_desc = "Missing or mismatched SHA-256".into();
+                            break;
+                        }
+                        if replay {
+                            progress
+                                .count
+                                .store(total_size, std::sync::atomic::Ordering::Relaxed);
+                        }
                         upload_success = true;
                         if curr_port == alt_port {
                             std::mem::swap(&mut target_port, &mut alt_port);
@@ -315,7 +379,9 @@ pub(crate) async fn send_with_fallback(
                         break;
                     } else {
                         last_err_desc = format!("HTTP {}", st);
-                        if st.is_client_error() && st.as_u16() != 404 {
+                        if st.as_u16() == 507
+                            || (st.is_client_error() && !matches!(st.as_u16(), 404 | 429))
+                        {
                             break;
                         }
                         state.logger.warn(
@@ -350,6 +416,9 @@ pub(crate) async fn send_with_fallback(
                         Some(format!("Target: {}:{}", effective_ip, curr_port)),
                     );
                 }
+            }
+            if current.is_some() {
+                previous_digest = current;
             }
         }
 

@@ -156,8 +156,8 @@ pub async fn open_logs_folder(state: State<'_, Arc<EngineState>>) -> Result<bool
 pub async fn get_mobile_share_info(
     state: State<'_, Arc<EngineState>>,
 ) -> Result<Value, String> {
+    let token = state.mobile_token().await;
     let cfg = state.config.read().await;
-    let token = state.mobile_token.read().await.clone();
     let ips = crate::net_utils::get_local_network_ips();
     let primary_ip = ips.first().cloned().unwrap_or_else(|| "127.0.0.1".to_string());
 
@@ -345,10 +345,72 @@ pub async fn pair_device(
         .or_else(|| local_ip_address::local_ip().ok().map(|ip| ip.to_string()))
         .unwrap_or_default();
 
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(35))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let saved = state
+        .config
+        .read()
+        .await
+        .paired_devices
+        .iter()
+        .find(|p| p.ip == target_ip || p.id == clean)
+        .and_then(|p| p.tls_certificate.clone());
+    // First pairing trusts the certificate advertised on the local network.
+    let certificate = if saved.is_some() {
+        saved
+    } else {
+        let probe = |port| {
+            http.get(format!("http://{target_ip}:{port}/api/status"))
+                .timeout(Duration::from_secs(3))
+                .send()
+        };
+        let mut status = probe(target_port).await;
+        if status.is_err() && matches!(target_port, 52520 | 8384) {
+            target_port = if target_port == 52520 { 8384 } else { 52520 };
+            status = probe(target_port).await;
+        }
+        match status {
+            Ok(r) if r.status().is_success() => r
+                .json::<Value>()
+                .await
+                .map_err(|e| e.to_string())?
+                .get("tlsCertificate")
+                .and_then(Value::as_str)
+                .map(String::from),
+            Ok(_) => None,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let mut actual_port = target_port;
+    let (client, url, our_cert) = if let Some(cert) = &certificate {
+        let identity = state
+            .certificate
+            .read()
+            .await
+            .clone()
+            .ok_or("HTTPS unavailable")?;
+        (
+            crate::secure::client(&target_ip, cert)?,
+            crate::secure::endpoint("pair"),
+            Some(identity),
+        )
+    } else {
+        (
+            http,
+            format!("http://{target_ip}:{actual_port}/api/pair"),
+            None,
+        )
+    };
+
     let payload = serde_json::json!({
         "deviceId": device_id,
         "deviceName": device_name,
         "authToken": local_token,
+        "tlsCertificate": our_cert,
         "ip": our_ip,
         "port": our_port,
         "wanIp": wan_ip,
@@ -356,24 +418,16 @@ pub async fn pair_device(
         "platform": if cfg!(target_os = "macos") { "darwin" } else { "win32" }
     });
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(35))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let mut actual_port = target_port;
-    let url = format!("http://{}:{}/api/pair", target_ip, actual_port);
     state.logger.info("Pairing", &format!("Initiating pairing handshake with {}:{}", target_ip, actual_port), None);
 
-    let mut resp = client.post(&url).json(&payload).send().await;
+    let mut resp = client.post(&url).timeout(Duration::from_secs(35)).json(&payload).send().await;
 
     // Retry up to 2 times with 350ms delay if connection failed and was not a timeout
     if resp.is_err() && !resp.as_ref().err().map(|e| e.is_timeout()).unwrap_or(false) {
         for attempt in 1..=2 {
             tokio::time::sleep(Duration::from_millis(350)).await;
             state.logger.info("Pairing", &format!("Retrying handshake with {}:{} (attempt {})", target_ip, actual_port, attempt + 1), None);
-            let retry_res = client.post(&url).json(&payload).send().await;
+            let retry_res = client.post(&url).timeout(Duration::from_secs(35)).json(&payload).send().await;
             if retry_res.is_ok() {
                 resp = retry_res;
                 break;
@@ -383,7 +437,7 @@ pub async fn pair_device(
 
     // Automatic fallback between standard ports 52520 <-> 8384 if initial connection failed and was not a timeout
     if resp.is_err() && !resp.as_ref().err().map(|e| e.is_timeout()).unwrap_or(false) {
-        if actual_port == 52520 || actual_port == 8384 {
+        if certificate.is_none() && (actual_port == 52520 || actual_port == 8384) {
             let fallback_port = if actual_port == 52520 { 8384 } else { 52520 };
             let fallback_url = format!("http://{}:{}/api/pair", target_ip, fallback_port);
             state.logger.info("Pairing", &format!("Handshake on port {} failed, attempting fallback port {}:{}", actual_port, target_ip, fallback_port), None);
@@ -442,12 +496,17 @@ pub async fn pair_device(
             receive_enabled: Some(true),
             connection_mode: Some("local".to_string()),
             auth_token: Some(shared_token),
+            tls_certificate: certificate,
             platform: None,
         };
 
         {
             let mut cfg = state.config.write().await;
             if let Some(existing) = cfg.paired_devices.iter_mut().find(|d| d.id == peer_device_id) {
+                if existing.tls_certificate.is_some() && existing.tls_certificate != paired_peer.tls_certificate {
+                    return Err("Peer certificate changed".into());
+                }
+                existing.tls_certificate = paired_peer.tls_certificate.clone();
                 existing.ip = target_ip.clone();
                 existing.port = actual_port;
                 existing.original_name = peer_device_name.clone();
@@ -829,6 +888,7 @@ pub async fn send_dropped_files(
     } else {
         file_paths.as_slice()
     };
+    if !queue_paths.is_empty() { state.mobile_token().await; }
     for p in queue_paths {
         let path_obj = std::path::Path::new(p);
         if let Ok(meta) = std::fs::metadata(path_obj) {

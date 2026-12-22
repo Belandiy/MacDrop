@@ -22,6 +22,8 @@ pub struct PairedDevice {
     pub connection_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_certificate: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
 }
@@ -233,6 +235,7 @@ mod tests {
                 receive_enabled: Some(true),
                 connection_mode: Some("local".to_string()),
                 auth_token: Some("secret".to_string()),
+                tls_certificate: None,
                 platform: Some("win32".to_string()),
             }],
             api_port: 52520,

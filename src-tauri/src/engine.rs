@@ -119,12 +119,40 @@ pub struct MobileFileQueueItem {
 }
 
 #[derive(Clone)]
+struct MobileSession {
+    token: String,
+    expires: tokio::time::Instant,
+    revoked: tokio_util::sync::CancellationToken,
+}
+impl Default for MobileSession {
+    fn default() -> Self {
+        Self {
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            expires: tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+            revoked: Default::default(),
+        }
+    }
+}
+impl MobileSession {
+    async fn ended(&self) {
+        tokio::select! {
+            _=self.revoked.cancelled()=>{},
+            _=tokio::time::sleep_until(self.expires)=>{},
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct EngineState {
     pub config: Arc<RwLock<AppConfig>>,
     pub logger: AppLogger,
     pub active: crate::progress::Active,
     pub history: Arc<RwLock<Vec<HistoryEntry>>>,
-    pub mobile_token: Arc<RwLock<String>>,
+    pub certificate: Arc<RwLock<Option<String>>>,
+    pub receipts: Arc<crate::receipts::Receipts>,
+    pub outbound: Arc<tokio::sync::Semaphore>,
+    pub slots: Arc<tokio::sync::Semaphore>,
+    mobile: Arc<RwLock<MobileSession>>,
     pub mobile_queue: Arc<RwLock<Vec<MobileFileQueueItem>>>,
     pub last_mobile_seen: Arc<RwLock<i64>>,
     pub discovered_peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
@@ -134,17 +162,16 @@ pub struct EngineState {
 
 impl EngineState {
     pub fn new(config: AppConfig, logger: AppLogger) -> Self {
-        use rand::Rng;
-        let mut rng = rand::rng();
-        let token_bytes: Vec<u8> = (0..16).map(|_| rng.random()).collect();
-        let token_hex: String = token_bytes.iter().map(|b| format!("{:02x}", b)).collect();
-
         Self {
             config: Arc::new(RwLock::new(config)),
             logger,
             active: Default::default(),
             history: Arc::new(RwLock::new(Vec::new())),
-            mobile_token: Arc::new(RwLock::new(token_hex)),
+            certificate: Default::default(),
+            receipts: Default::default(),
+            outbound: Arc::new(tokio::sync::Semaphore::new(4)),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            mobile: Default::default(),
             mobile_queue: Arc::new(RwLock::new(Vec::new())),
             last_mobile_seen: Arc::new(RwLock::new(0)),
             discovered_peers: Arc::new(RwLock::new(HashMap::new())),
@@ -181,29 +208,25 @@ impl EngineState {
         }
     }
 
+    async fn mobile_session(&self, rotate: bool) -> MobileSession {
+        let mut session = self.mobile.write().await;
+        if rotate || session.expires <= tokio::time::Instant::now() {
+            session.revoked.cancel();
+            self.mobile_queue.write().await.clear();
+            *self.last_mobile_seen.write().await = 0;
+            *session = MobileSession::default();
+        }
+        session.clone()
+    }
+
+    pub async fn mobile_token(&self) -> String {
+        self.mobile_session(false).await.token
+    }
+
     pub async fn regenerate_mobile_session_token(&self) -> String {
-        let token_hex = {
-            use rand::Rng;
-            let mut rng = rand::rng();
-            let token_bytes: Vec<u8> = (0..16).map(|_| rng.random()).collect();
-            token_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>()
-        };
-
-        {
-            let mut t = self.mobile_token.write().await;
-            *t = token_hex.clone();
-        }
-        {
-            let mut q = self.mobile_queue.write().await;
-            q.clear();
-        }
-        {
-            let mut l = self.last_mobile_seen.write().await;
-            *l = 0;
-        }
-
+        let session = self.mobile_session(true).await;
         self.emit_status_changed().await;
-        token_hex
+        session.token
     }
 
     pub async fn emit_status_changed(&self) {
@@ -249,6 +272,7 @@ impl EngineState {
                 receive_enabled: Some(true),
                 connection_mode: Some("local".to_string()),
                 auth_token: None,
+                tls_certificate: None,
                 platform: Some("mobile".to_string()),
             });
         }
@@ -286,6 +310,9 @@ pub fn get_safe_resolved_path(target_folder: &str, rel_path: &str, filename: &st
         return None;
     }
 
+    if Path::new(rel_path).components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        return None;
+    }
     let base = PathBuf::from(target_folder);
     let candidate = if !rel_path.is_empty() {
         let p = Path::new(rel_path);
@@ -352,6 +379,8 @@ struct PairingPayload {
     port: Option<u16>,
     #[serde(rename = "authToken")]
     auth_token: Option<String>,
+    #[serde(rename = "tlsCertificate")]
+    tls_certificate: Option<String>,
     #[serde(rename = "wanIp")]
     wan_ip: Option<String>,
     #[serde(rename = "remotePort")]
@@ -364,6 +393,7 @@ async fn handle_status(State(state): State<Arc<EngineState>>) -> impl IntoRespon
     let cfg = state.config.read().await;
 
     Json(serde_json::json!({
+        "tlsCertificate": state.certificate.read().await.clone(),
         "status": "ok",
         "deviceId": status.device_id,
         "deviceName": status.device_name,
@@ -376,6 +406,7 @@ async fn handle_status(State(state): State<Arc<EngineState>>) -> impl IntoRespon
 async fn handle_pair(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<EngineState>>,
+    tls: Option<axum::Extension<SecureTransport>>,
     Json(payload): Json<PairingPayload>,
 ) -> impl IntoResponse {
     let clean_ip = match addr.ip() {
@@ -394,12 +425,19 @@ async fn handle_pair(
         clean_ip
     };
 
-    let is_already_paired = {
-        let cfg = state.config.read().await;
-        cfg.paired_devices.iter().any(|d| d.id == payload.device_id)
-    };
-
-    if is_already_paired {
+    if payload.tls_certificate.is_some() != tls.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let previous = state.config.read().await.paired_devices.iter()
+        .find(|d| d.id == payload.device_id).cloned();
+    if let Some(old) = &previous {
+        if old.tls_certificate.is_some() && old.tls_certificate != payload.tls_certificate {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    // Rotating a token or upgrading a legacy peer needs local approval.
+    if previous.as_ref().is_some_and(|p| p.auth_token.is_some() &&
+        p.auth_token == payload.auth_token && p.tls_certificate == payload.tls_certificate) {
         let token = payload.auth_token.clone().unwrap_or_else(|| {
             use rand::Rng;
             let mut rng = rand::rng();
@@ -576,6 +614,7 @@ async fn handle_pair(
                 receive_enabled: Some(true),
                 connection_mode: Some("local".to_string()),
                 auth_token: Some(token.clone()),
+                tls_certificate: payload.tls_certificate.clone(),
                 platform: None,
             };
 
@@ -651,6 +690,12 @@ pub fn chrono_like_now() -> String {
 }
 
 fn internal_error(error: std::io::Error) -> (StatusCode, String) {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "Insufficient disk space".into(),
+        );
+    }
     (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
 }
 
@@ -661,7 +706,11 @@ async fn receive_upload(
     target: &Path,
     id: &str,
     peer: &str,
-) -> Result<(PathBuf, u64), (StatusCode, String)> {
+) -> Result<(PathBuf, u64, String), (StatusCode, String)> {
+    let _permit = state
+        .slots
+        .try_acquire()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Busy".into()))?;
     let expected = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -694,7 +743,11 @@ async fn receive_upload(
     Ok(saved)
 }
 
+#[derive(Clone)]
+struct SecureTransport;
+
 async fn handle_upload(
+    tls: Option<axum::Extension<SecureTransport>>,
     State(state): State<Arc<EngineState>>,
     headers: HeaderMap,
     body: Body,
@@ -714,18 +767,32 @@ async fn handle_upload(
         let cfg = state.config.read().await;
         let peer = cfg.paired_devices.iter().find(|d| d.id == sender_id);
         if peer.is_none() {
-            state.logger.warn("Security", "Blocked upload from unpaired device", Some(sender_id.to_string()));
-            return Err((StatusCode::UNAUTHORIZED, "Устройство не сопряжено".to_string()));
+            state.logger.warn(
+                "Security",
+                "Blocked upload from unpaired device",
+                Some(sender_id.to_string()),
+            );
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Устройство не сопряжено".to_string(),
+            ));
         }
 
         let peer = peer.unwrap();
+        if peer.tls_certificate.is_some() && tls.is_none() {
+            return Err((StatusCode::FORBIDDEN, "HTTPS required".into()));
+        }
         if peer.receive_enabled == Some(false) {
             return Err((StatusCode::FORBIDDEN, "Прием файлов отключен".to_string()));
         }
 
         if let Some(expected_token) = &peer.auth_token {
             if expected_token != auth_token {
-                state.logger.warn("Security", "Invalid auth token in upload", Some(sender_id.to_string()));
+                state.logger.warn(
+                    "Security",
+                    "Invalid auth token in upload",
+                    Some(sender_id.to_string()),
+                );
                 return Err((StatusCode::UNAUTHORIZED, "Неверный auth токен".to_string()));
             }
         }
@@ -744,18 +811,49 @@ async fn handle_upload(
         .map(urlencoding_decode)
         .unwrap_or_default();
 
-    let safe_target = get_safe_resolved_path(&target_folder, &rel_path, &filename)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Недопустимый путь файла".to_string()))?;
+    let safe_target =
+        get_safe_resolved_path(&target_folder, &rel_path, &filename).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Недопустимый путь файла".to_string(),
+            )
+        })?;
 
-    let (final_path, bytes_transferred) = receive_upload(
-        &state, &headers, body, &safe_target, sender_id, &peer_name
-    ).await?;
+    let mut reservation = if let Some(value) = headers.get("x-transfer-id") {
+        let id = value
+            .to_str()
+            .ok()
+            .and_then(|v| uuid::Uuid::parse_str(v).ok())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid transfer ID".into()))?;
+        let guard = state
+            .receipts
+            .reserve(sender_id, id)
+            .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "Already uploading".into()))?;
+        if let Some(saved) = guard.as_ref() {
+            return Ok(upload_response(saved, true));
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    let (final_path, bytes_transferred, digest) =
+        receive_upload(&state, &headers, body, &safe_target, sender_id, &peer_name).await?;
 
     let actual_name = final_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&filename)
         .to_string();
+
+    let receipt = crate::receipts::Receipt {
+        filename: actual_name.clone(),
+        size: bytes_transferred,
+        digest,
+    };
+    if let Some(ref mut guard) = reservation {
+        **guard = Some(receipt.clone());
+    }
+    drop(reservation);
 
     // Add to history
     let now = SystemTime::now()
@@ -776,19 +874,32 @@ async fn handle_upload(
 
     state.history.write().await.push(history_entry);
     state.emit_status_changed().await;
-    state.logger.info("Engine", &format!("Received file: {} ({} bytes)", actual_name, bytes_transferred), None);
+    state.logger.info(
+        "Engine",
+        &format!(
+            "Received file: {} ({} bytes)",
+            actual_name, bytes_transferred
+        ),
+        None,
+    );
 
     // Show native notification if enabled
     let cfg = state.config.read().await;
     if cfg.notifications {
-        show_desktop_notification("MacDrop: Файл получен!", &format!("{} сохранён в папку", actual_name));
+        show_desktop_notification(
+            "MacDrop: Файл получен!",
+            &format!("{} сохранён в папку", actual_name),
+        );
     }
 
-    Ok(Json(serde_json::json!({
-        "success": true,
-        "filename": actual_name,
-        "bytesReceived": bytes_transferred
-    })))
+    Ok(upload_response(&receipt, false))
+}
+
+fn upload_response(saved: &crate::receipts::Receipt, replay: bool) -> Response {
+    ([("x-content-sha256", saved.digest.as_str()),("x-macdrop-replay",if replay {"1"} else {"0"})],
+    Json(serde_json::json!({
+        "success":true, "filename":saved.filename,"bytesReceived":saved.size,"sha256":saved.digest
+    }))).into_response()
 }
 
 pub fn show_desktop_notification(title: &str, body: &str) {
@@ -835,7 +946,7 @@ async fn handle_mobile_page(
     State(state): State<Arc<EngineState>>,
     Query(query): Query<MobileQuery>,
 ) -> Response {
-    let current_token = state.mobile_token.read().await.clone();
+    let current_token = state.mobile_token().await;
     let is_authorized = query.token.as_ref() == Some(&current_token);
 
     if !is_authorized {
@@ -871,7 +982,7 @@ async fn handle_mobile_status(
     headers: HeaderMap,
     Query(query): Query<MobileQuery>,
 ) -> Response {
-    let current_token = state.mobile_token.read().await.clone();
+    let current_token = state.mobile_token().await;
     let token_header = headers.get("x-mobile-token").and_then(|v| v.to_str().ok());
     let is_authorized = query.token.as_deref() == Some(&current_token)
         || token_header == Some(&current_token);
@@ -896,10 +1007,11 @@ async fn handle_mobile_upload(
     Query(query): Query<MobileQuery>,
     body: Body,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let current_token = state.mobile_token.read().await.clone();
+    let session = state.mobile_session(false).await;
+    let current_token = session.token.clone();
     let token_header = headers.get("x-mobile-token").and_then(|v| v.to_str().ok());
-    let is_authorized = query.token.as_deref() == Some(&current_token)
-        || token_header == Some(&current_token);
+    let is_authorized =
+        query.token.as_deref() == Some(&current_token) || token_header == Some(&current_token);
 
     if !is_authorized {
         return Err((StatusCode::UNAUTHORIZED, "Unauthorized".to_string()));
@@ -915,12 +1027,18 @@ async fn handle_mobile_upload(
     let target_folder = cfg.target_folder.clone();
     drop(cfg);
 
-    let safe_target = get_safe_resolved_path(&target_folder, "", &filename)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Недопустимое имя файла".to_string()))?;
+    let safe_target = get_safe_resolved_path(&target_folder, "", &filename).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Недопустимое имя файла".to_string(),
+        )
+    })?;
 
-    let (final_path, bytes_transferred) = receive_upload(
-        &state, &headers, body, &safe_target, "mobile-web", "Телефон (Web Drop)"
-    ).await?;
+    let (final_path, bytes_transferred, digest) = tokio::select! {
+        biased;
+        _ = session.ended() => return Err((StatusCode::UNAUTHORIZED,"Session expired".into())),
+        saved = receive_upload(&state,&headers,body,&safe_target,"mobile-web","Телефон (Web Drop)") => saved?,
+    };
 
     let actual_name = final_path
         .file_name()
@@ -945,13 +1063,17 @@ async fn handle_mobile_upload(
     };
 
     state.history.write().await.push(history_entry);
-    state.logger.info("Engine", &format!("Mobile uploaded file: {}", actual_name), None);
+    state.logger.info(
+        "Engine",
+        &format!("Mobile uploaded file: {}", actual_name),
+        None,
+    );
     state.mark_mobile_activity().await;
     state.emit_status_changed().await;
 
     Ok(Json(serde_json::json!({
         "success": true,
-        "filename": actual_name
+        "filename": actual_name, "sha256":digest, "bytesReceived":bytes_transferred
     })))
 }
 
@@ -960,7 +1082,7 @@ async fn handle_mobile_files(
     headers: HeaderMap,
     Query(query): Query<MobileQuery>,
 ) -> Response {
-    let current_token = state.mobile_token.read().await.clone();
+    let current_token = state.mobile_token().await;
     let token_header = headers.get("x-mobile-token").and_then(|v| v.to_str().ok());
     let is_authorized = query.token.as_deref() == Some(&current_token)
         || token_header == Some(&current_token);
@@ -993,7 +1115,8 @@ async fn handle_mobile_download(
     Query(query): Query<MobileQuery>,
     AxumPath(filename): AxumPath<String>,
 ) -> Result<Response, (StatusCode, String)> {
-    let current_token = state.mobile_token.read().await.clone();
+    let session=state.mobile_session(false).await;
+    let current_token=session.token.clone();
     let token_header = headers.get("x-mobile-token").and_then(|v| v.to_str().ok());
     let is_authorized =
         query.token.as_deref() == Some(&current_token) || token_header == Some(&current_token);
@@ -1014,6 +1137,8 @@ async fn handle_mobile_download(
             return Err((StatusCode::NOT_FOUND, "Файл не найден".to_string()));
         }
 
+        let permit=state.outbound.clone().try_acquire_owned()
+            .map_err(|_|(StatusCode::TOO_MANY_REQUESTS,"Busy".to_string()))?;
         let queued_archive = entry.archive.clone();
         drop(queue);
         let mut dl_filename = decoded.clone();
@@ -1035,11 +1160,10 @@ async fn handle_mobile_download(
         )
         .await;
         let archive = if directory {
-            Some(
-                streaming::archive(path.clone(), (*progress.cancel).clone())
-                    .await
-                    .map_err(internal_error)?,
-            )
+            tokio::select! {
+                _=session.ended()=>return Err((StatusCode::UNAUTHORIZED,"Session expired".into())),
+                result=streaming::archive(path.clone(), (*progress.cancel).clone())=>Some(result.map_err(internal_error)?),
+            }
         } else {
             None
         };
@@ -1061,7 +1185,7 @@ async fn handle_mobile_download(
         let body = Body::from_stream(
             stream
                 .inspect(move |chunk| {
-                    let _keep_archive = (&archive, &queued_archive);
+                    let _keep_archive = (&archive, &queued_archive, &permit);
                     if chunk.is_ok() {
                         let done =
                             progress.count.load(std::sync::atomic::Ordering::Relaxed) == size;
@@ -1071,7 +1195,12 @@ async fn handle_mobile_download(
                         }
                     }
                 })
-                .take_until(async move { stop.cancelled().await }),
+                .take_until(async move {
+                    tokio::select! {
+                        _=stop.cancelled()=>{},
+                        _=session.ended()=>{},
+                    }
+                }),
         );
         let mut res = Response::new(body);
         res.headers_mut()
@@ -1106,6 +1235,28 @@ pub async fn start_http_server(state: Arc<EngineState>) {
         cfg.api_port
     };
 
+    let sessions=state.clone();
+    tokio::spawn(async move {
+        loop {
+            let current=sessions.mobile_session(false).await;
+            current.ended().await;
+            if !current.revoked.is_cancelled() {
+                sessions.mobile_session(false).await;
+                sessions.emit_status_changed().await;
+            }
+        }
+    });
+    let secure_app = Router::new()
+        .route("/api/pair", post(handle_pair))
+        .route("/api/upload", post(handle_upload))
+        .layer(axum::Extension(SecureTransport))
+        .with_state(state.clone());
+    let tls_addr = SocketAddr::from(([0,0,0,0], crate::secure::PORT));
+    match crate::secure::listen(&crate::config::get_config_dir(), tls_addr, secure_app).await {
+        Ok((cert,_)) => *state.certificate.write().await = Some(cert),
+        Err(e) => { state.logger.error("HTTPS", &e.to_string(), None); }
+    }
+
     let app = Router::new()
         .route("/api/status", get(handle_status))
         .route("/api/ping", get(handle_status))
@@ -1117,7 +1268,7 @@ pub async fn start_http_server(state: Arc<EngineState>) {
         .route("/api/mobile/upload", post(handle_mobile_upload))
         .route("/api/mobile/files", get(handle_mobile_files))
         .route("/api/mobile/download/{filename}", get(handle_mobile_download))
-        .layer(DefaultBodyLimit::disable())
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state.clone());
 
@@ -1266,6 +1417,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn https_authenticated_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        let router = Router::new()
+            .route("/api/upload", post(handle_upload))
+            .layer(axum::Extension(SecureTransport))
+            .with_state(state.clone());
+        let (cert, addr) =
+            crate::secure::listen(dir.path(), "127.0.0.1:0".parse().unwrap(), router)
+                .await
+                .unwrap();
+        {
+            let mut cfg = state.config.write().await;
+            cfg.paired_devices[0].auth_token = Some("secret".into());
+            cfg.paired_devices[0].tls_certificate = Some(cert.clone());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("x-device-id", "sender".parse().unwrap());
+        headers.insert("x-auth-token", "secret".parse().unwrap());
+        headers.insert("x-filename", "saved.bin".parse().unwrap());
+        assert!(matches!(
+            handle_upload(None, State(state.clone()), headers.clone(), Body::empty()).await,
+            Err((StatusCode::FORBIDDEN, _))
+        ));
+        let client = crate::secure::client("127.0.0.1", &cert).unwrap();
+        let url = format!("https://macdrop.invalid:{}/api/upload", addr.port());
+        let res = client
+            .post(url)
+            .headers(headers)
+            .body("abc")
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        assert_eq!(
+            res.headers()["x-content-sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(std::fs::read(dir.path().join("saved.bin")).unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn replay_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-device-id", "sender".parse().unwrap());
+        headers.insert("x-filename", "test.bin".parse().unwrap());
+        headers.insert(
+            "x-transfer-id",
+            uuid::Uuid::new_v4().to_string().parse().unwrap(),
+        );
+        let send = || {
+            handle_upload(
+                None,
+                State(state.clone()),
+                headers.clone(),
+                Body::from("abc"),
+            )
+        };
+        let permits = state.slots.acquire_many(4).await.unwrap();
+        assert!(matches!(
+            send().await,
+            Err((StatusCode::TOO_MANY_REQUESTS, _))
+        ));
+        drop(permits);
+        let first = send().await.unwrap().into_response();
+        assert_eq!(
+            first.headers()["x-content-sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let second = send().await.unwrap().into_response();
+        assert_eq!(second.headers()["x-macdrop-replay"], "1");
+        assert_eq!(state.history.read().await.len(), 1);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        headers.remove("x-transfer-id");
+        headers.insert("content-length", u64::MAX.into());
+        let res = handle_upload(None, State(state.clone()), headers, Body::empty()).await;
+        assert!(matches!(res, Err((StatusCode::INSUFFICIENT_STORAGE, _))));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn expires_and_revokes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        let first = state.mobile_session(false).await;
+        state.mobile.write().await.expires = tokio::time::Instant::now();
+        let second = state.mobile_session(false).await;
+        assert_ne!(first.token, second.token);
+        assert!(first.revoked.is_cancelled());
+        state.regenerate_mobile_session_token().await;
+        assert!(second.revoked.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn cancel_pending_upload() {
         let dir = tempfile::tempdir().unwrap();
         let state = transfer_state(dir.path());
@@ -1307,7 +1554,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-device-id", "sender".parse().unwrap());
         headers.insert("x-filename", "sample.bin".parse().unwrap());
-        let denied = handle_upload(State(state.clone()), headers.clone(), Body::from("bad")).await;
+        let denied = handle_upload(None, State(state.clone()), headers.clone(), Body::from("bad")).await;
         assert!(matches!(denied, Err((StatusCode::UNAUTHORIZED, _))));
         let mobile = |headers| {
             handle_mobile_upload(
@@ -1324,7 +1571,7 @@ mod tests {
         assert!(dir.path().read_dir().unwrap().next().is_none());
         headers.insert(
             "x-mobile-token",
-            state.mobile_token.read().await.parse().unwrap(),
+            state.mobile_token().await.parse().unwrap(),
         );
         let _ = mobile(headers.clone()).await.unwrap();
         let path = dir.path().join("sample.bin");

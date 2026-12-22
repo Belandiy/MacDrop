@@ -26,13 +26,18 @@ tauri-plugin-log = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tempfile = "3"
+sha2 = "0.10"
+fs2 = "0.4"
+rcgen = "0.13"
+axum-server = {version="0.8", features=["tls-rustls-no-provider"]}
+rustls = {version="0.23", default-features=false, features=["ring","std","tls12"]}
 axum = { version = "0.8" }
 tower-http = { version = "0.6", features = ["cors"] }
 dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.9"
 local-ip-address = "0.6"
-reqwest = { version = "0.12", features = ["stream", "json"] }
+reqwest = { version = "0.12", features = ["stream", "json", "rustls-tls-manual-roots"] }
 notify-rust = "4"
 rfd = "0.15"
 open = "5"
@@ -43,6 +48,3 @@ window-vibrancy = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-
-[dev-dependencies]
-sha2 = "0.10"

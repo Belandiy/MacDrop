@@ -1,5 +1,6 @@
 use axum::body::Body;
 use futures_util::{Stream, StreamExt};
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -33,16 +34,30 @@ pub async fn source(
     )
 }
 
+const RESERVE: u64 = 64 * 1024 * 1024;
+fn check_space(dir: &Path, bytes: u64) -> io::Result<()> {
+    if fs2::available_space(dir)?.saturating_sub(RESERVE) < bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "Insufficient disk space",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn receive(
     body: Body,
     target: &Path,
     expected: Option<u64>,
     count: Counter,
-) -> io::Result<(PathBuf, u64)> {
+) -> io::Result<(PathBuf, u64, String)> {
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::other("Missing directory"))?;
     tokio::fs::create_dir_all(parent).await?;
+    check_space(parent, expected.unwrap_or(1))?;
+    let mut next_check = 8 * 1024 * 1024;
+    let mut hash = Sha256::new();
     // Same filesystem so publication never needs a second copy.
     let (file, mut temp) = tempfile::Builder::new()
         .suffix(".part")
@@ -53,7 +68,12 @@ pub async fn receive(
     let mut written = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(io::Error::other)?;
+        if written + chunk.len() as u64 >= next_check {
+            check_space(parent, chunk.len() as u64)?;
+            next_check = written + 8 * 1024 * 1024;
+        }
         writer.write_all(&chunk).await?;
+        hash.update(&chunk);
         written += chunk.len() as u64;
         count.store(written, Ordering::Relaxed);
     }
@@ -68,7 +88,7 @@ pub async fn receive(
     for _ in 0..32 {
         let path = crate::engine::get_non_conflicting_path(target.to_owned());
         match temp.persist_noclobber(&path) {
-            Ok(()) => return Ok((path, written)),
+            Ok(()) => return Ok((path, written, format!("{:x}", hash.finalize()))),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => temp = e.path,
             Err(e) => return Err(e.error),
         }
@@ -85,6 +105,7 @@ pub async fn archive(dir: PathBuf, cancel: CancellationToken) -> io::Result<temp
         let mut zip = ZipWriter::new(std::io::BufWriter::with_capacity(BLOCK, file));
         let mut buf = vec![0; BLOCK];
         let mut dirs = vec![dir.clone()];
+        let mut budget = 0;
         let output = path.canonicalize()?;
         while let Some(folder) = dirs.pop() {
             for entry in std::fs::read_dir(folder)? {
@@ -125,6 +146,11 @@ pub async fn archive(dir: PathBuf, cancel: CancellationToken) -> io::Result<temp
                         if n == 0 {
                             break;
                         }
+                        if budget < n {
+                            check_space(output.parent().unwrap(), 8 * 1024 * 1024)?;
+                            budget = 8 * 1024 * 1024;
+                        }
+                        budget -= n;
                         zip.write_all(&buf[..n])?;
                     }
                 }

@@ -10,6 +10,8 @@ pub mod mobile_web;
 pub mod net_utils;
 pub mod transfer;
 mod streaming;
+mod secure;
+mod receipts;
 mod progress;
 pub mod tray;
 
