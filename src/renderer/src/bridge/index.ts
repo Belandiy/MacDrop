@@ -161,7 +161,11 @@ export function initTauriBridge(): void {
     },
 
     pairDevice: async (input) => {
-      return await invokeTauri('pair_device', { input }, { success: false, error: 'Not implemented' });
+      try {
+        return await tauriCore.invoke<Awaited<ReturnType<MacDropApi['pairDevice']>>>('pair_device', { input });
+      } catch (err) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) };
+      }
     },
 
     unpairDevice: async (deviceId) => {

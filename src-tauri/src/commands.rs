@@ -373,16 +373,25 @@ pub async fn pair_device(
             target_port = if target_port == 52520 { 8384 } else { 52520 };
             status = probe(target_port).await;
         }
-        match status {
-            Ok(r) if r.status().is_success() => r
-                .json::<Value>()
-                .await
-                .map_err(|e| e.to_string())?
-                .get("tlsCertificate")
-                .and_then(Value::as_str)
-                .map(String::from),
-            Ok(_) => None,
-            Err(e) => return Err(e.to_string()),
+        let response = status.map_err(|e| crate::net_utils::connection_error(&e))?;
+        if response.status().is_success() {
+            let primary = response.json::<Value>().await.map_err(|e| e.to_string())?;
+            let mut cert = primary["tlsCertificate"].as_str().map(String::from);
+            // An older instance may occupy the main port while Tauri serves the other.
+            if cert.is_none() && !has_explicit_port && matches!(target_port, 52520 | 8384) {
+                let other = if target_port == 52520 { 8384 } else { 52520 };
+                if let Ok(reply) = probe(other).await.and_then(|r| r.error_for_status()) {
+                    if let Ok(second) = reply.json::<Value>().await {
+                        cert = matching_certificate(&primary, &second);
+                        if cert.is_some() {
+                            target_port = other;
+                        }
+                    }
+                }
+            }
+            cert
+        } else {
+            None
         }
     };
     let mut actual_port = target_port;
@@ -455,13 +464,7 @@ pub async fn pair_device(
             let msg = if err.is_timeout() {
                 "Таймаут подключения: удаленное устройство не ответило вовремя или отклонило запрос".to_string()
             } else {
-                let source_msg = std::error::Error::source(&err)
-                    .map(|s| format!(" | cause: {}", s))
-                    .unwrap_or_default();
-                format!(
-                    "Не удалось подключиться к {}:{}. Убедитесь, что MacDrop запущен на удалённом устройстве и Windows Firewall не блокирует порты 52520/8384 (TCP) и 8385 (UDP). ({}{})",
-                    target_ip, actual_port, err, source_msg
-                )
+                format!("Не удалось подключиться к {}. {}", target_ip, crate::net_utils::connection_error(&err))
             };
             state.logger.error("Pairing", &msg, None);
             return Ok(serde_json::json!({
@@ -932,4 +935,22 @@ pub async fn cancel_transfer(state: State<'_, Arc<EngineState>>) -> Result<bool,
     cancel.cancel();
     state.logger.info("Engine", "Active transfer cancelled", None);
     Ok(true)
+}
+
+
+fn matching_certificate(primary: &Value, other: &Value) -> Option<String> {
+    let id = primary["deviceId"].as_str()?;
+    if id.is_empty() || other["deviceId"].as_str()? != id {
+        return None;
+    }
+    other["tlsCertificate"].as_str().map(String::from)
+}
+
+#[test]
+fn alternate_port_requires_same_device() {
+    let primary = serde_json::json!({"deviceId":"pc"});
+    let other = serde_json::json!({"deviceId":"pc","tlsCertificate":"cert"});
+    assert_eq!(matching_certificate(&primary, &other).as_deref(), Some("cert"));
+    assert_eq!(matching_certificate(&serde_json::json!({"deviceId":"other"}), &other), None);
+    assert_eq!(matching_certificate(&primary, &primary), None);
 }

@@ -99,16 +99,6 @@ pub(crate) async fn send_with_fallback(
         state.emit_status_changed().await;
         return Ok(true);
     }
-    fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
-        let mut parts = vec![e.to_string()];
-        let mut curr = e.source();
-        while let Some(src) = curr {
-            parts.push(src.to_string());
-            curr = src.source();
-        }
-        parts.join(" -> ")
-    }
-
     let (target_ip, mut target_port, auth_token, peer_name, peer_id, remote_ip, remote_port) = {
         let cfg = state.config.read().await;
         let discovered = state.discovered_peers.read().await;
@@ -399,7 +389,7 @@ pub(crate) async fn send_with_fallback(
                     }
                 }
                 Err(e) => {
-                    last_err_desc = format_error_chain(&e);
+                    last_err_desc = crate::net_utils::connection_error(&e);
                     if e.is_body() || e.is_builder() {
                         break;
                     }

@@ -125,3 +125,17 @@ mod tests {
         }
     }
 }
+
+pub fn connection_error(error: &reqwest::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut cause = std::error::Error::source(error);
+    while let Some(err) = cause {
+        #[cfg(target_os = "macos")]
+        if err.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) == Some(65) {
+            parts.insert(0, "Нет маршрута до устройства. Проверьте доступ MacDrop в настройках macOS → Конфиденциальность и безопасность → Локальная сеть и подключение к сети.".into());
+        }
+        parts.push(err.to_string());
+        cause = err.source();
+    }
+    parts.join(" -> ")
+}
