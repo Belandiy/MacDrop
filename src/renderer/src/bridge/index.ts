@@ -1,3 +1,4 @@
+import { version } from '../../../../package.json';
 import type { MacDropApi, LogEntry, UpdateProgressInfo, UpdateStateInfo } from '../vite-env';
 import * as tauriCore from '@tauri-apps/api/core';
 import * as tauriEvent from '@tauri-apps/api/event';
@@ -5,11 +6,6 @@ import * as tauriEvent from '@tauri-apps/api/event';
 // Checks if running inside Tauri webview
 export const isTauri = (): boolean => {
   return typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
-};
-
-// Check if running inside Electron
-export const isElectron = (): boolean => {
-  return typeof window !== 'undefined' && Boolean(window.macdrop && !isTauri());
 };
 
 const DEFAULT_CONFIG = {
@@ -21,7 +17,7 @@ const DEFAULT_CONFIG = {
   discoveryMode: 'all',
   autoAcceptPaired: true,
   enableRemoteTransfer: true,
-  upnpEnabled: true,
+  upnpEnabled: false,
   pairedDevices: []
 };
 
@@ -34,11 +30,6 @@ const DEFAULT_STATUS = {
 };
 
 export function initTauriBridge(): void {
-  // If already set by Electron preload, keep it
-  if (window.macdrop && !isTauri()) {
-    return;
-  }
-
   const invokeTauri = async (cmd: string, args?: Record<string, any>, fallback?: any) => {
     if (tauriCore?.invoke) {
       try {
@@ -53,7 +44,7 @@ export function initTauriBridge(): void {
 
   const bridgeApi: MacDropApi = {
     platform: typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? 'darwin' : 'win32',
-    version: '2.3.6',
+    version,
 
     getConfig: async () => {
       const cfg = await invokeTauri('get_config', undefined, null);
@@ -61,7 +52,7 @@ export function initTauriBridge(): void {
     },
 
     saveConfig: async (config) => {
-      return await invokeTauri('save_config', { config }, config);
+      return await tauriCore.invoke('save_config', { config });
     },
 
     selectFolder: async () => {
@@ -69,11 +60,11 @@ export function initTauriBridge(): void {
     },
 
     openFolder: async () => {
-      return (await invokeTauri('open_folder', undefined, true)) ?? true;
+      return (await invokeTauri('open_folder', undefined, false)) ?? false;
     },
 
     openFile: async (filename: string) => {
-      return (await invokeTauri('open_file', { filename }, true)) ?? true;
+      return (await invokeTauri('open_file', { filename }, false)) ?? false;
     },
 
     getStatus: async () => {
@@ -86,7 +77,7 @@ export function initTauriBridge(): void {
     },
 
     sendDroppedFiles: async (filePaths, targetDeviceId) => {
-      return await invokeTauri('send_dropped_files', { filePaths, targetDeviceId }, { success: true });
+      return await tauriCore.invoke('send_dropped_files', { filePaths, targetDeviceId });
     },
 
     pickAndSendFiles: async (targetDeviceId) => {
@@ -98,34 +89,36 @@ export function initTauriBridge(): void {
     },
 
     cancelTransfer: async () => {
-      return await invokeTauri('cancel_transfer', undefined, true);
+      return await invokeTauri('cancel_transfer', undefined, false);
     },
 
     respondPairingRequest: async (requestId, approved) => {
-      return await invokeTauri('respond_pairing_request', { requestId, approved }, true);
+      return await invokeTauri('respond_pairing_request', { requestId, approved }, false);
     },
 
     onPairingRequest: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('pairing-request', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
 
     updateDeviceName: async (deviceId, newName) => {
-      return await invokeTauri('update_device_name', { deviceId, newName }, true);
+      return await invokeTauri('update_device_name', { deviceId, newName }, false);
     },
 
     removeDevice: async (deviceId) => {
-      return await invokeTauri('remove_device', { deviceId }, true);
+      return await invokeTauri('remove_device', { deviceId }, false);
     },
 
     toggleDeviceReceive: async (deviceId, enabled) => {
-      return await invokeTauri('toggle_device_receive', { deviceId, enabled }, true);
+      return await invokeTauri('toggle_device_receive', { deviceId, enabled }, false);
     },
 
     getDeviceHistory: async (deviceId) => {
@@ -133,7 +126,7 @@ export function initTauriBridge(): void {
     },
 
     toggleAutostart: async (enable) => {
-      return await invokeTauri('toggle_autostart', { enable }, true);
+      return await invokeTauri('toggle_autostart', { enable }, false);
     },
 
     minimizeWindow: () => {
@@ -169,7 +162,7 @@ export function initTauriBridge(): void {
     },
 
     unpairDevice: async (deviceId) => {
-      return await invokeTauri('unpair_device', { deviceId }, true);
+      return await invokeTauri('unpair_device', { deviceId }, false);
     },
 
     getDiscoveredPeers: async () => {
@@ -197,6 +190,7 @@ export function initTauriBridge(): void {
     onPeersUpdate: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('peers-update', (event: any) => {
           const raw = event.payload || [];
           const normalized = (Array.isArray(raw) ? raw : []).map((p: any) => ({
@@ -208,9 +202,10 @@ export function initTauriBridge(): void {
           }));
           callback(normalized);
         }).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
@@ -218,10 +213,12 @@ export function initTauriBridge(): void {
     onStatusUpdate: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('status-update', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
@@ -229,20 +226,23 @@ export function initTauriBridge(): void {
     onProgressUpdate: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('progress-update', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
 
+    setUpnpEnabled: (enable) => tauriCore.invoke('set_upnp_enabled', { enable }),
     getUpnpStatus: async () => {
       return await invokeTauri('get_upnp_status', undefined, { enabled: false, active: false });
     },
 
     checkForUpdates: async () => {
-      return await invokeTauri('check_for_updates', undefined, null);
+      return await tauriCore.invoke('check_for_updates');
     },
 
     installUpdate: async () => {
@@ -256,10 +256,12 @@ export function initTauriBridge(): void {
     onUpdateAvailable: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('update-available', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
@@ -267,10 +269,12 @@ export function initTauriBridge(): void {
     onUpdateDownloaded: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('update-downloaded', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
@@ -278,10 +282,12 @@ export function initTauriBridge(): void {
     onUpdateStatus: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('update-status', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
@@ -289,32 +295,22 @@ export function initTauriBridge(): void {
     onUpdateProgress: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('update-download-progress', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
 
     getMobileShareInfo: async () => {
-      return await invokeTauri('get_mobile_share_info', undefined, {
-        ips: ['127.0.0.1'],
-        port: 52520,
-        token: 'temp-token',
-        url: 'http://127.0.0.1:52520/share',
-        computerName: 'MacDrop'
-      });
+      return await tauriCore.invoke('get_mobile_share_info');
     },
 
     regenerateMobileToken: async () => {
-      return await invokeTauri('regenerate_mobile_token', undefined, {
-        ips: ['127.0.0.1'],
-        port: 52520,
-        token: 'new-token',
-        url: 'http://127.0.0.1:52520/share',
-        computerName: 'MacDrop'
-      });
+      return await tauriCore.invoke('regenerate_mobile_token');
     },
 
     getLogs: async () => {
@@ -322,20 +318,22 @@ export function initTauriBridge(): void {
     },
 
     clearLogs: async () => {
-      return await invokeTauri('clear_logs', undefined, true);
+      return await invokeTauri('clear_logs', undefined, false);
     },
 
     openLogsFolder: async () => {
-      return await invokeTauri('open_logs_folder', undefined, true);
+      return await invokeTauri('open_logs_folder', undefined, false);
     },
 
     onLogEntry: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('new-log-entry', (event: any) => callback(event.payload)).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },
@@ -343,10 +341,12 @@ export function initTauriBridge(): void {
     onLogsCleared: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;
+        let disposed = false;
         tauriEvent.listen('logs-cleared', () => callback()).then((fn: any) => {
-          unlistenFn = fn;
-        });
-        return () => { if (unlistenFn) unlistenFn(); };
+          if (disposed) fn();
+          else unlistenFn = fn;
+        }).catch(console.error);
+        return () => { disposed = true; unlistenFn?.(); };
       }
       return () => {};
     },

@@ -2,10 +2,10 @@ use crate::logger::AppLogger;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
-const RULE_NAME_TCP: &str = "MacDrop TCP";
-const RULE_NAME_UDP: &str = "MacDrop UDP";
+const RULE_NAME_TCP: &str = "MacDrop Tauri TCP";
+const RULE_NAME_UDP: &str = "MacDrop Tauri UDP";
 
-/// Ensures Windows Firewall allows inbound TCP (ports 52520, 8384) and UDP (port 8385).
+/// Ensures Windows Firewall allows inbound TCP (ports 52520, 52521, 8384) and UDP (port 8385).
 /// Uses `netsh advfirewall` — runs silently, idempotent (checks before adding).
 /// If rules already exist, does nothing. Does not require elevation for check,
 /// but adding rules requires admin. Failures are logged but non-fatal.
@@ -30,7 +30,7 @@ pub fn ensure_firewall_rules(logger: &AppLogger) {
             logger,
             RULE_NAME_TCP,
             "TCP",
-            "52520,8384",
+            "52520,52521,8384",
             "Allow MacDrop HTTP API (local network file transfer)",
         );
     }
@@ -77,7 +77,7 @@ fn add_rule(logger: &AppLogger, name: &str, protocol: &str, ports: &str, descrip
             &format!("protocol={}", protocol),
             &format!("localport={}", ports),
             &format!("description={}", description),
-            "profile=private,public",
+            "profile=private",
             "enable=yes",
         ])
         .creation_flags(0x08000000) // CREATE_NO_WINDOW

@@ -148,6 +148,7 @@ pub struct EngineState {
     pub logger: AppLogger,
     pub active: crate::progress::Active,
     pub history: Arc<RwLock<Vec<HistoryEntry>>>,
+    pub running: crate::progress::Running,
     pub certificate: Arc<RwLock<Option<String>>>,
     pub receipts: Arc<crate::receipts::Receipts>,
     pub outbound: Arc<tokio::sync::Semaphore>,
@@ -166,6 +167,7 @@ impl EngineState {
             config: Arc::new(RwLock::new(config)),
             logger,
             active: Default::default(),
+            running: Default::default(),
             history: Arc::new(RwLock::new(Vec::new())),
             certificate: Default::default(),
             receipts: Default::default(),
@@ -181,6 +183,7 @@ impl EngineState {
     }
 
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        let _ = self.logger.handle.set(handle.clone());
         if let Ok(mut h) = self.app_handle.try_write() {
             *h = Some(handle);
         }
@@ -217,6 +220,18 @@ impl EngineState {
             *session = MobileSession::default();
         }
         session.clone()
+    }
+
+    pub(crate) async fn queue_mobile(&self, token: &str, item: MobileFileQueueItem) -> Result<(), String> {
+        // Hold the session until insertion, so rotation cannot publish an old file to a new phone.
+        let session = self.mobile.read().await;
+        if session.token != token || session.expires <= tokio::time::Instant::now() {
+            return Err("Сессия телефона завершена".into());
+        }
+        let mut queue = self.mobile_queue.write().await;
+        queue.retain(|entry| entry.filename != item.filename);
+        queue.insert(0, item);
+        Ok(())
     }
 
     pub async fn mobile_token(&self) -> String {
@@ -301,7 +316,7 @@ pub fn get_safe_resolved_path(target_folder: &str, rel_path: &str, filename: &st
 
     let sanitized_filename: String = raw_name
         .chars()
-        .map(|c| if ['/', '\\', '?', '%', '*', ':', '|', '"', '<', '>'].contains(&c) { '_' } else { c })
+        .map(|c| if ['/', '\\', '?', '*', ':', '|', '"', '<', '>'].contains(&c) { '_' } else { c })
         .collect::<String>()
         .trim()
         .to_string();
@@ -456,6 +471,8 @@ async fn handle_pair(
                 existing.original_name = payload.device_name.clone();
                 existing.ip = effective_ip.clone();
                 existing.port = payload.port.unwrap_or(52520);
+                existing.remote_ip = payload.wan_ip.clone();
+                existing.remote_port = payload.remote_port;
                 existing.auth_token = Some(token.clone());
                 existing.last_seen = now;
                 existing.connection_mode = Some("local".to_string());
@@ -513,6 +530,7 @@ async fn handle_pair(
             "success": true,
             "deviceId": resp_device_id,
             "deviceName": resp_device_name,
+            "wanIp": state.config.read().await.wan_ip,
             "authToken": token,
         }))).into_response();
     }
@@ -572,7 +590,6 @@ async fn handle_pair(
             let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
-            let _ = win.emit("pairing-request", &event);
         }
         let _ = handle.emit("pairing-request", &event);
 
@@ -601,7 +618,7 @@ async fn handle_pair(
                 .unwrap_or_default()
                 .as_millis() as i64;
 
-            let paired = PairedDevice {
+            let mut paired = PairedDevice {
                 id: device_id.clone(),
                 original_name: device_name.clone(),
                 custom_name: device_name.clone(),
@@ -620,6 +637,10 @@ async fn handle_pair(
 
             let (resp_device_id, resp_device_name) = {
                 let mut cfg = state.config.write().await;
+                if let Some(old) = cfg.paired_devices.iter().find(|d| d.id == device_id) {
+                    paired.custom_name = old.custom_name.clone();
+                    paired.receive_enabled = old.receive_enabled;
+                }
                 cfg.paired_devices.retain(|d| d.id != device_id);
                 cfg.paired_devices.push(paired);
                 save_config(&cfg);
@@ -661,6 +682,7 @@ async fn handle_pair(
                 "success": true,
                 "deviceId": resp_device_id,
                 "deviceName": resp_device_name,
+                "wanIp": state.config.read().await.wan_ip,
                 "authToken": token,
             }))).into_response()
         }
@@ -1127,7 +1149,8 @@ async fn handle_mobile_download(
 
     state.mark_mobile_activity().await;
 
-    let decoded = urlencoding_decode(&filename);
+    // Axum Path already decodes percent escapes.
+    let decoded = filename;
     let queue = state.mobile_queue.read().await;
     let item = queue.iter().find(|i| i.filename == decoded);
 
@@ -1205,10 +1228,8 @@ async fn handle_mobile_download(
         let mut res = Response::new(body);
         res.headers_mut()
             .insert(header::CONTENT_LENGTH, size.into());
-        let cd_header = format!(
-            "attachment; filename=\"{}\"",
-            dl_filename.replace('"', "\\\"")
-        );
+        let cd_header = format!("attachment; filename*=UTF-8''{}",
+            urlencoding::encode(&dl_filename));
         if let Ok(val) = cd_header.parse() {
             res.headers_mut().insert(header::CONTENT_DISPOSITION, val);
         }
@@ -1228,6 +1249,34 @@ async fn handle_mobile_download(
 // -----------------------------------------------------------------------------
 // HTTP Server Starter
 // -----------------------------------------------------------------------------
+
+fn http_routes(state: Arc<EngineState>) -> Router {
+    Router::new()
+        .route("/api/status", get(handle_status))
+        .route("/api/ping", get(handle_status))
+        .route("/api/pair", post(handle_pair))
+        .route("/api/upload", post(handle_upload))
+        .route("/mobile", get(handle_mobile_page))
+        .route("/api/mobile/logo", get(handle_mobile_logo))
+        .route("/api/mobile/status", get(handle_mobile_status))
+        .route("/api/mobile/upload", post(handle_mobile_upload))
+        .route("/api/mobile/files", get(handle_mobile_files))
+        .route("/api/mobile/download/{filename}", get(handle_mobile_download))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn bind_http(addr: SocketAddr) -> std::io::Result<(tokio::net::TcpListener,u16)> {
+    let socket = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && addr.port() != 8384 =>
+            tokio::net::TcpListener::bind((addr.ip(),8384)).await?,
+        Err(error) => return Err(error),
+    };
+    let port = socket.local_addr()?.port();
+    Ok((socket,port))
+}
 
 pub async fn start_http_server(state: Arc<EngineState>) {
     let port = {
@@ -1257,43 +1306,35 @@ pub async fn start_http_server(state: Arc<EngineState>) {
         Err(e) => { state.logger.error("HTTPS", &e.to_string(), None); }
     }
 
-    let app = Router::new()
-        .route("/api/status", get(handle_status))
-        .route("/api/ping", get(handle_status))
-        .route("/api/pair", post(handle_pair))
-        .route("/api/upload", post(handle_upload))
-        .route("/mobile", get(handle_mobile_page))
-        .route("/api/mobile/logo", get(handle_mobile_logo))
-        .route("/api/mobile/status", get(handle_mobile_status))
-        .route("/api/mobile/upload", post(handle_mobile_upload))
-        .route("/api/mobile/files", get(handle_mobile_files))
-        .route("/api/mobile/download/{filename}", get(handle_mobile_download))
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(CorsLayer::permissive())
-        .with_state(state.clone());
+    let app = http_routes(state.clone());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     state.logger.info("Engine", &format!("Starting HTTP engine on port {}", port), None);
 
+    // Advertise only a socket this process owns, including when an older client is running.
+    let (listener, bound_port) = match bind_http(addr).await {
+        Ok(bound) => bound,
+        Err(error) => {
+            state.logger.error("Engine", "Cannot start HTTP listener", Some(error.to_string()));
+            return;
+        }
+    };
+    if bound_port != port {
+        state.config.write().await.api_port = bound_port;
+        state.logger.warn("Engine", "Primary port occupied", Some(bound_port.to_string()));
+        state.emit_status_changed().await;
+    }
     let main_app = app.clone();
     let main_state = state.clone();
     tokio::spawn(async move {
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => {
-                main_state.logger.info("Engine", &format!("HTTP engine listening on http://0.0.0.0:{}", port), None);
-                let make_service = main_app.into_make_service_with_connect_info::<SocketAddr>();
-                if let Err(err) = axum::serve(listener, make_service).await {
-                    main_state.logger.error("Engine", &format!("HTTP server stopped with error: {}", err), None);
-                }
-            }
-            Err(err) => {
-                main_state.logger.error("Engine", &format!("Failed to bind TCP port {}: {}", port, err), None);
-            }
+        let service = main_app.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(err) = axum::serve(listener, service).await {
+            main_state.logger.error("Engine", &format!("HTTP server stopped: {err}"), None);
         }
     });
 
     // Dual-port listening: if main port is not 8384, also listen on legacy port 8384 for backward compatibility
-    if port != 8384 {
+    if bound_port != 8384 {
         let legacy_addr = SocketAddr::from(([0, 0, 0, 0], 8384));
         let legacy_app = app.clone();
         let legacy_state = state.clone();
@@ -1414,6 +1455,70 @@ mod tests {
         }))
         .unwrap();
         Arc::new(EngineState::new(cfg, AppLogger::new()))
+    }
+
+    #[tokio::test]
+    async fn airbridge_roundtrip_and_session_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        let router = http_routes(state.clone());
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(socket, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        let token = state.mobile_token().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let page = client.get(format!("{base}/mobile?token={token}")).send().await.unwrap();
+        assert!(page.status().is_success());
+        let name = "Тест + 20%25.bin";
+        let encoded = urlencoding::encode(name);
+        let data = vec![17u8; 512 * 1024 + 1];
+        let upload = client.post(format!("{base}/api/mobile/upload"))
+            .header("x-mobile-token", &token).header("x-filename", encoded.as_ref())
+            .body(data.clone()).send().await.unwrap();
+        assert_eq!(upload.status(), StatusCode::OK);
+        assert!(state.mobile_queue.read().await.is_empty());
+        crate::transfer::execute_peer_transfer(state.clone(),
+            vec![dir.path().join(name).to_string_lossy().into_owned()],Some("mobile-web".into())).await.unwrap();
+        let list = client.get(format!("{base}/api/mobile/files?token={token}")).send()
+            .await.unwrap().json::<serde_json::Value>().await.unwrap();
+        assert_eq!(list["files"][0]["name"], name);
+        let url = format!("{base}/api/mobile/download/{encoded}?token={token}");
+        let downloaded = client.get(&url).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        assert_eq!(downloaded.as_ref(),data.as_slice());
+        state.regenerate_mobile_session_token().await;
+        assert_eq!(client.get(url).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+        assert!(state.mobile_queue.read().await.is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn pairing_approval_and_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = transfer_state(dir.path());
+        for approved in [false, true] {
+            let request = serde_json::from_value(serde_json::json!({
+                "deviceId":"pc-test", "deviceName":"Laptop", "authToken":"test-token", "port":52520
+            })).unwrap();
+            let task = tokio::spawn(handle_pair(ConnectInfo("127.0.0.1:5000".parse().unwrap()),
+                State(state.clone()), None, Json(request)));
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let mut requests = state.pending_pairing_requests.lock().await;
+                    if let Some(key) = requests.keys().next().cloned() {
+                        break requests.remove(&key).unwrap();
+                    }
+                    drop(requests);
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            reply.send(approved).unwrap();
+            let response = task.await.unwrap().into_response();
+            assert_eq!(response.status(), if approved { StatusCode::OK } else { StatusCode::FORBIDDEN });
+            let cfg = state.config.read().await;
+            assert_eq!(cfg.paired_devices.iter().any(|p| p.id == "pc-test"), approved);
+        }
     }
 
     #[tokio::test]
@@ -1553,7 +1658,7 @@ mod tests {
         state.config.write().await.paired_devices[0].auth_token = Some("secret".into());
         let mut headers = HeaderMap::new();
         headers.insert("x-device-id", "sender".parse().unwrap());
-        headers.insert("x-filename", "sample.bin".parse().unwrap());
+        headers.insert("x-filename", urlencoding::encode("пример%20.bin").parse().unwrap());
         let denied = handle_upload(None, State(state.clone()), headers.clone(), Body::from("bad")).await;
         assert!(matches!(denied, Err((StatusCode::UNAUTHORIZED, _))));
         let mobile = |headers| {
@@ -1574,7 +1679,7 @@ mod tests {
             state.mobile_token().await.parse().unwrap(),
         );
         let _ = mobile(headers.clone()).await.unwrap();
-        let path = dir.path().join("sample.bin");
+        let path = dir.path().join("пример%20.bin");
         assert_eq!(fs::read(&path).unwrap(), b"phone");
         crate::transfer::execute_peer_transfer(
             state.clone(),
@@ -1587,10 +1692,11 @@ mod tests {
             State(state.clone()),
             headers,
             Query(MobileQuery { token: None }),
-            AxumPath("sample.bin".into()),
+            AxumPath("пример%20.bin".into()),
         )
         .await
         .unwrap();
+        assert!(response.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().contains("%2520"));
         let data = axum::body::to_bytes(response.into_body(), 10)
             .await
             .unwrap();

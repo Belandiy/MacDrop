@@ -1,3 +1,4 @@
+import { version } from '../../../../package.json';
 import React, { useState, useEffect } from 'react';
 import { X, Bell, Power, Sliders, Terminal, RefreshCw, Languages } from 'lucide-react';
 import { TargetFolderSetting } from './settings/TargetFolderSetting';
@@ -58,13 +59,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCheckForUpdates = async () => {},
   onInstallUpdate = () => {},
   platform = window.macdrop?.platform || 'darwin',
-  appVersion = window.macdrop?.version || '2.3.5'
+  appVersion = window.macdrop?.version || version
 }) => {
   const { t, language: ctxLanguage, setLanguage, availableLanguages } = useTranslation();
   const activeLanguage: SupportedLanguage = language || ctxLanguage;
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [upnpStatus, setUpnpStatus] = useState<UpnpStatus | null>(null);
   const [errorCount, setErrorCount] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isOpen || !upnpStatus?.active) return;
+    const timer = window.setInterval(() => {
+      window.macdrop.getUpnpStatus().then(setUpnpStatus).catch(console.error);
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, upnpStatus?.active]);
 
   useEffect(() => {
     if (isOpen) {
@@ -276,7 +285,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              <UpnpStatusSection upnpStatus={upnpStatus} />
+              <UpnpStatusSection upnpStatus={upnpStatus} onChange={setUpnpStatus} />
             </>
           )}
 

@@ -68,7 +68,7 @@ function checkInsideZone(
 /**
  * Robust Drag & Drop Hook:
  * - Native Tauri Webview DragDrop integration (WebKit on macOS does not provide file paths in DOM).
- * - Fallback HTML5 Drag & Drop with Watchdog Debounce (100ms) for Electron and test environments.
+ * - Fallback HTML5 Drag & Drop with Watchdog Debounce (100ms) for browser tests.
  * - Continuous geometric collision detection for main dropzone and individual device targets.
  * - Hit-tests both explicitly registered elements and DOM nodes marked with [data-device-id].
  */

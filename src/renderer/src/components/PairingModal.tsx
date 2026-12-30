@@ -194,7 +194,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
         if (info) {
           setMobileInfo(info);
           if (info.ips && info.ips.length > 0) {
-            setSelectedMobileIp((prev) => prev || info.ips[0]);
+            setSelectedMobileIp((prev) => info.ips.includes(prev) ? prev : info.ips[0]);
           }
         }
       }).catch(() => {});
@@ -204,6 +204,24 @@ export const PairingModal: React.FC<PairingModalProps> = ({
       setIpValidationError(null);
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !showMobileQr) return;
+    let disposed = false;
+    const refresh = async () => {
+      try {
+        const info = await window.macdrop?.getMobileShareInfo?.();
+        if (!disposed && info) {
+          setMobileInfo(info);
+          setSelectedMobileIp((prev) => info.ips.includes(prev) ? prev : info.ips[0] || '');
+        }
+      } catch (err) {
+        if (!disposed) setError(String(err));
+      }
+    };
+    const timer = window.setInterval(refresh, 5000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [isOpen, showMobileQr]);
 
   const handleTriggerScan = async () => {
     setIsScanning(true);
@@ -224,7 +242,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
     const host = parts[0];
     const port = parts[1];
 
-    if (port && (!/^\d+$/.test(port) || parseInt(port, 10) > 65535)) {
+    if (parts.length > 2 || (parts.length === 2 && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535))) {
       setIpValidationError(t('pairing.enterValidIp'));
       return false;
     }
@@ -232,7 +250,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
     const ipv4Regex = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
     const hostRegex = /^[a-zA-Z0-9.-]+$/;
 
-    if (!ipv4Regex.test(host) && !hostRegex.test(host)) {
+    if (!ipv4Regex.test(host) && (parts.length > 1 || !hostRegex.test(host) || (/^[0-9.]+$/.test(host) && host.includes('.')))) {
       setIpValidationError(t('pairing.enterValidIp'));
       return false;
     }
@@ -271,7 +289,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
     setError(null);
 
     try {
-      const target = peer.port && peer.ip ? `${peer.ip}:${peer.port}` : (peer.ip || peer.deviceId);
+      const target = peer.deviceId || peer.ip;
       const res = await onPairWithCode(target);
       if (res.success) {
         setSuccessNotice(t('pairing.connectedSuccess', { name: peer.deviceName }));

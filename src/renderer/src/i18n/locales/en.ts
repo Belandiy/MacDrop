@@ -178,6 +178,9 @@ export const en: LocaleSchema = {
 
   // History / Recent Transfers
   history: {
+    activeLabel: 'In progress',
+    cancelledLabel: 'Cancelled',
+    failed: 'Failed',
     title: 'Transfer History',
     recentFiles: 'Recent Files',
     emptyTitle: 'Transfer history is empty',
@@ -228,6 +231,9 @@ export const en: LocaleSchema = {
     notifications: 'Desktop Notifications',
     notificationsDesc: 'Show banner when files arrive',
     daemonPreferences: 'Daemon Preferences',
+    upnpOff: 'Off',
+    upnpOpen: 'Open HTTPS port 52521 on the router for 1 hour',
+    upnpClose: 'Close port',
     upnpTitle: 'Remote Access (UPnP)',
     portOpened: 'Port {port} mapped',
     searchingRouter: 'Searching router...',
@@ -292,6 +298,8 @@ export const en: LocaleSchema = {
 
   // Updates
   updates: {
+    idleTitle: 'No update check yet',
+    idleDesc: 'Check for a new version using the button below.',
     title: 'Updates',
     editionMac: 'macOS Edition',
     editionWin: 'Windows Edition',

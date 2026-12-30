@@ -45,11 +45,11 @@ export const UpdatesSection: React.FC<UpdatesSectionProps> = ({
     }
   };
 
-  const isChecking = updateState.status === 'checking' || isManualChecking;
+  const isChecking = updateState.status === 'checking' || updateState.status === 'available' || isManualChecking;
   const isDownloading = updateState.status === 'downloading';
   const isDownloaded = updateState.status === 'downloaded';
   const isError = updateState.status === 'error';
-  const isUpToDate = updateState.status === 'not-available' || (!isChecking && !isDownloading && !isDownloaded && !isError);
+  const isUpToDate = updateState.status === 'not-available';
 
   const percent = Math.min(Math.max(Math.round(updateState.percent || 0), 0), 100);
 
@@ -119,7 +119,7 @@ export const UpdatesSection: React.FC<UpdatesSectionProps> = ({
               </div>
               <div>
                 <h4 className="text-[12px] font-medium text-[#F2F2F7]">
-                  {t('updates.downloading', { version: updateState.version || '2.0.0' })}
+                  {t('updates.downloading', { version: updateState.version || '' })}
                 </h4>
                 <p className="text-[10px] text-[#8E8E93]">
                   {t('updates.downloadingDesc')}
@@ -185,7 +185,7 @@ export const UpdatesSection: React.FC<UpdatesSectionProps> = ({
         </div>
       )}
 
-      {isUpToDate && !isDownloaded && !isDownloading && !isChecking && !isError && (
+      {(isUpToDate || updateState.status === 'idle') && !isDownloaded && !isDownloading && !isChecking && !isError && (
         <div className="p-3.5 rounded-[8px] bg-black/30 border border-white/[0.08] flex flex-col gap-3">
           <div className="flex items-start gap-2.5">
             <div className="w-7 h-7 rounded-[6px] bg-[#34C759]/15 border border-[#34C759]/30 flex items-center justify-center shrink-0 text-[#34C759]">
@@ -193,10 +193,10 @@ export const UpdatesSection: React.FC<UpdatesSectionProps> = ({
             </div>
             <div>
               <h4 className="text-[12px] font-medium text-[#F2F2F7]">
-                {t('updates.upToDateTitle')}
+                {isUpToDate ? t('updates.upToDateTitle') : t('updates.idleTitle')}
               </h4>
               <p className="text-[11px] text-[#8E8E93] mt-0.5 leading-relaxed">
-                {t('updates.upToDateDesc')}
+                {isUpToDate ? t('updates.upToDateDesc') : t('updates.idleDesc')}
               </p>
             </div>
           </div>

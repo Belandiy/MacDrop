@@ -26,7 +26,7 @@ pub(crate) async fn send_with_fallback(
 ) -> Result<bool, String> {
     let _permit = state.outbound.acquire().await.map_err(|e| e.to_string())?;
     if target_device_id.as_deref() == Some("mobile-web") {
-        state.mobile_token().await;
+        let session_token = state.mobile_token().await;
         for path_str in file_paths {
             let path = PathBuf::from(&path_str);
             let mut send_filename = path
@@ -65,21 +65,13 @@ pub(crate) async fn send_with_fallback(
                 .unwrap_or_default()
                 .as_millis() as i64;
 
-            // Add to mobile queue for immediate download from phone
-            {
-                let mut queue = state.mobile_queue.write().await;
-                queue.retain(|i| i.filename != send_filename);
-                queue.insert(
-                    0,
-                    crate::engine::MobileFileQueueItem {
-                        archive,
-                        filename: send_filename.clone(),
-                        path: send_path.to_string_lossy().to_string(),
-                        size: total_size,
-                        mtime_ms: now,
-                    },
-                );
-            }
+            state.queue_mobile(&session_token, crate::engine::MobileFileQueueItem {
+                archive,
+                filename: send_filename.clone(),
+                path: send_path.to_string_lossy().into_owned(),
+                size: total_size,
+                mtime_ms: now,
+            }).await?;
 
             // Record in history
             let entry = HistoryEntry {
@@ -254,6 +246,7 @@ pub(crate) async fn send_with_fallback(
                 }
             };
 
+            let wire_port = if certificate.is_some() { crate::secure::PORT } else { curr_port };
             let (client, url) = if let Some(cert) = &certificate {
                 if label == "alt_port" {
                     continue;
@@ -345,25 +338,31 @@ pub(crate) async fn send_with_fallback(
                                 .store(total_size, std::sync::atomic::Ordering::Relaxed);
                         }
                         upload_success = true;
-                        if curr_port == alt_port {
+                        if label == "alt_port" {
                             std::mem::swap(&mut target_port, &mut alt_port);
                         }
                         state.logger.info(
                             "Transfer",
                             &format!(
                                 "File \"{}\" sent successfully to {}:{} ({})",
-                                send_filename, effective_ip, curr_port, label
+                                send_filename, effective_ip, wire_port, label
                             ),
-                            Some(format!("Target: {}:{}", effective_ip, curr_port)),
+                            Some(format!("Target: {}:{}", effective_ip, wire_port)),
                         );
 
-                        // If working port or IP changed, persist to config
+                        // A successful remote retry must not replace the last LAN endpoint.
                         let mut cfg = state.config.write().await;
                         if let Some(p) = cfg.paired_devices.iter_mut().find(|d| d.id == peer_id) {
-                            if p.ip != effective_ip || p.port != curr_port {
-                                p.ip = effective_ip.clone();
-                                p.port = curr_port;
-                                crate::config::save_config(&cfg);
+                            p.last_seen = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+                            if label == "remote_ip" {
+                                p.connection_mode = Some("remote".into());
+                            } else {
+                                p.connection_mode = Some("local".into());
+                                if p.ip != effective_ip || p.port != curr_port {
+                                    p.ip = effective_ip.clone();
+                                    p.port = curr_port;
+                                    crate::config::save_config(&cfg);
+                                }
                             }
                         }
                         break;
@@ -381,10 +380,10 @@ pub(crate) async fn send_with_fallback(
                                 attempt_idx + 1,
                                 label,
                                 effective_ip,
-                                curr_port,
+                                wire_port,
                                 last_err_desc
                             ),
-                            Some(format!("Target: {}:{}", effective_ip, curr_port)),
+                            Some(format!("Target: {}:{}", effective_ip, wire_port)),
                         );
                     }
                 }
@@ -400,10 +399,10 @@ pub(crate) async fn send_with_fallback(
                             attempt_idx + 1,
                             label,
                             effective_ip,
-                            curr_port,
+                            wire_port,
                             last_err_desc
                         ),
-                        Some(format!("Target: {}:{}", effective_ip, curr_port)),
+                        Some(format!("Target: {}:{}", effective_ip, wire_port)),
                     );
                 }
             }

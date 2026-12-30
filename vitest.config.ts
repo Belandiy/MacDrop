@@ -3,7 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     environment: 'jsdom',
-    setupFiles: ['./vitest.setup.ts'],
+    include: ['src/renderer/**/*.test.{ts,tsx}', 'src/renderer/**/*.spec.{ts,tsx}'],
     globals: true,
   },
 });

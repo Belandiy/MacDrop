@@ -5,10 +5,11 @@
   "identifier": "com.macdrop.desktop",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:5173",
+    "devUrl": "http://127.0.0.1:5173",
     "beforeDevCommand": "npm run dev:tauri",
     "beforeBuildCommand": "npm run build:tauri"
   },
+  "plugins": { "updater": { "pubkey": "" } },
   "app": {
     "macOSPrivateApi": true,
     "windows": [

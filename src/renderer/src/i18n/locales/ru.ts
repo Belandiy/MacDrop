@@ -176,6 +176,9 @@ export const ru = {
 
   // History / Recent Transfers
   history: {
+    activeLabel: 'В процессе',
+    cancelledLabel: 'Отменено',
+    failed: 'Ошибка',
     title: 'История передач',
     recentFiles: 'Последние файлы',
     emptyTitle: 'История передач пуста',
@@ -226,6 +229,9 @@ export const ru = {
     notifications: 'Всплывающие уведомления',
     notificationsDesc: 'Системные баннеры о файлах',
     daemonPreferences: 'Системные настройки',
+    upnpOff: 'Выключено',
+    upnpOpen: 'Открыть HTTPS-порт 52521 на роутере на 1 час',
+    upnpClose: 'Закрыть порт',
     upnpTitle: 'Удалённый доступ (UPnP)',
     portOpened: 'Порт {port} открыт',
     searchingRouter: 'Поиск роутера...',
@@ -290,6 +296,8 @@ export const ru = {
 
   // Updates
   updates: {
+    idleTitle: 'Обновления ещё не проверялись',
+    idleDesc: 'Нажмите кнопку, чтобы проверить наличие новой версии.',
     title: 'Обновление',
     editionMac: 'macOS Edition',
     editionWin: 'Windows Edition',

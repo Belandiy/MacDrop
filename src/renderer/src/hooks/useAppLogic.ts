@@ -23,7 +23,7 @@ export function useAppLogic() {
 
   const [status, setStatus] = useState<any>({
     isConnected: false,
-    pairedDevices: [],
+    pairedDevices: undefined,
     currentProgress: null,
     recentHistory: []
   });
@@ -45,7 +45,7 @@ export function useAppLogic() {
   });
 
   const platform = window.macdrop?.platform || 'win32';
-  const devicesRaw = config.pairedDevices || status.pairedDevices || [];
+  const devicesRaw = status.pairedDevices ?? config.pairedDevices ?? [];
   // Stabilize reference — only changes when actual device data changes
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const devices: PairedDevice[] = useMemo(() => devicesRaw, [JSON.stringify(devicesRaw)]);
@@ -57,7 +57,7 @@ export function useAppLogic() {
       });
 
       window.macdrop.getStatus().then((st) => {
-        if (st) setStatus(st);
+        if (st) setStatus((prev: any) => ({ ...st, currentProgress: prev.currentProgress }));
       });
 
       const unsubStatus = window.macdrop.onStatusUpdate((newStatus) => {
@@ -180,8 +180,11 @@ export function useAppLogic() {
     if (window.macdrop) {
       const folder = await window.macdrop.selectFolder();
       if (folder) {
-        const updated = await window.macdrop.saveConfig({ targetFolder: folder });
-        setConfig(updated);
+        try {
+          setConfig(await window.macdrop.saveConfig({ targetFolder: folder }));
+        } catch (error) {
+          window.alert(String(error));
+        }
       }
     }
   }, []);
@@ -198,22 +201,24 @@ export function useAppLogic() {
         const targetId = targetDeviceId || activeTargetDeviceId || (devices.length > 0 ? devices[0].id : undefined);
         await window.macdrop.sendDroppedFiles(filePaths, targetId);
       } catch (err) {
-        console.error('Failed to send dropped files:', err);
+        window.alert(String(err));
       }
     }
   }, [activeTargetDeviceId, devices]);
 
   const handleToggleAutoStart = useCallback(async (enable: boolean) => {
     if (window.macdrop) {
-      await window.macdrop.toggleAutostart(enable);
-      const updated = await window.macdrop.saveConfig({ ...config, autoStart: enable });
-      setConfig(updated);
+      try {
+        setConfig(await window.macdrop.saveConfig({ autoStart: enable }));
+      } catch (error) {
+        window.alert(String(error));
+      }
     }
   }, [config]);
 
   const handleToggleNotifications = useCallback(async (enable: boolean) => {
     if (window.macdrop) {
-      const updated = await window.macdrop.saveConfig({ ...config, notifications: enable });
+      const updated = await window.macdrop.saveConfig({ notifications: enable });
       setConfig(updated);
     }
   }, [config]);
@@ -223,7 +228,7 @@ export function useAppLogic() {
       localStorage.setItem('macdrop_language', lang);
     } catch {}
     if (window.macdrop?.saveConfig) {
-      const updated = await window.macdrop.saveConfig({ ...config, language: lang });
+      const updated = await window.macdrop.saveConfig({ language: lang });
       setConfig(updated);
     } else {
       setConfig((prev: any) => ({ ...prev, language: lang }));
@@ -299,7 +304,12 @@ export function useAppLogic() {
   const handleCheckForUpdates = useCallback(async () => {
     if (window.macdrop?.checkForUpdates) {
       setUpdateState((prev) => ({ ...prev, status: 'checking', error: undefined }));
-      await window.macdrop.checkForUpdates();
+      try {
+        const result = await window.macdrop.checkForUpdates();
+        if (result) setUpdateState(result);
+      } catch (reason) {
+        setUpdateState({ status: 'error', error: String(reason) });
+      }
     }
   }, []);
 

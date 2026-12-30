@@ -1,3 +1,5 @@
+mod router;
+mod updates;
 pub mod autostart;
 pub mod commands;
 pub mod config;
@@ -24,39 +26,87 @@ use crate::logger::AppLogger;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cfg = load_config();
-    if cfg.auto_start {
-        let _ = crate::autostart::set_system_autostart(true);
+    let mut cfg = match load_config() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            rfd::MessageDialog::new().set_title("MacDrop")
+                .set_description(format!("Не удалось открыть настройки MacDrop: {error}"))
+                .set_level(rfd::MessageLevel::Error).show();
+            return;
+        }
+    };
+    // A saved address is useful for reconnecting, but does not prove the peer is online.
+    for peer in &mut cfg.paired_devices {
+        peer.connection_mode = Some("offline".into());
+        peer.last_seen = 0;
     }
     let app_logger = AppLogger::new();
     let engine_state = Arc::new(EngineState::new(cfg, app_logger.clone()));
 
-    // On Windows, ensure firewall rules exist for UDP discovery and TCP HTTP API
-    #[cfg(target_os = "windows")]
-    {
-        let logger = engine_state.logger.clone();
-        crate::firewall::ensure_firewall_rules(&logger);
-    }
-
-    // Launch background HTTP server
-    let server_state = engine_state.clone();
-    tauri::async_runtime::spawn(async move {
-        start_http_server(server_state).await;
-    });
-
-    // Launch background UDP Peer Discovery (AirDrop radar)
-    let discovery_state = engine_state.clone();
-    tauri::async_runtime::spawn(async move {
-        crate::discovery::start_peer_discovery(discovery_state).await;
-    });
-
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
+        .manage(router::Mapping::default())
         .setup({
             let state_for_setup = engine_state.clone();
             move |app| {
                 state_for_setup.set_app_handle(app.handle().clone());
                 app.manage(state_for_setup.clone());
-                let _ = crate::tray::setup_tray(app.handle(), state_for_setup);
+                // On Windows, ensure firewall rules exist for UDP discovery and TCP HTTP API
+                #[cfg(target_os = "windows")]
+                {
+                    let logger = state_for_setup.logger.clone();
+                    crate::firewall::ensure_firewall_rules(&logger);
+                }
+
+                // Launch background HTTP server
+                let server_state = state_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    start_http_server(server_state).await;
+                });
+
+                // Launch background UDP Peer Discovery (AirDrop radar)
+                let discovery_state = state_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::discovery::start_peer_discovery(discovery_state).await;
+                });
+
+                if !cfg!(debug_assertions) && state_for_setup.config.try_read().is_ok_and(|cfg| cfg.auto_start) {
+                    if let Err(e) = crate::autostart::set_system_autostart(true) {
+                        state_for_setup.logger.warn("Autostart", &e, None);
+                    }
+                }
+                // Hide on close only when the tray can actually reopen the window.
+                match crate::tray::setup_tray(app.handle(), state_for_setup.clone()) {
+                    Ok(()) => {
+                        if let Some(main) = app.get_webview_window("main") {
+                            let window = main.clone();
+                            main.on_window_event(move |event| {
+                                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                                    if window.hide().is_ok() { api.prevent_close(); }
+                                }
+                            });
+                        }
+                    }
+                    Err(e) => { state_for_setup.logger.error("Tray", &e.to_string(), None); }
+                }
+                if option_env!("MACDROP_UPDATER_PUBLIC_KEY").is_some_and(|key| !key.trim().is_empty()) {
+                    let handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                            updates::check_for_updates(handle.clone()).await;
+                            tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                        }
+                    });
+                }
 
                 #[cfg(target_os = "macos")]
                 {
@@ -115,6 +165,11 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            router::get_upnp_status,
+            router::set_upnp_enabled,
+            updates::check_for_updates,
+            updates::install_update,
+            updates::get_update_status,
             commands::get_config,
             commands::save_config,
             commands::get_status,
@@ -147,6 +202,16 @@ pub fn run() {
             commands::pick_and_send_folder,
             commands::cancel_transfer,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                if let Some(window) = _app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+        });
 }

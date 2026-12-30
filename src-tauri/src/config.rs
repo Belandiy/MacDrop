@@ -50,6 +50,15 @@ pub struct AppConfig {
     pub custom_remote_host: Option<String>,
 }
 
+#[cfg(test)]
+pub fn get_config_dir() -> PathBuf {
+    thread_local! {
+        static TEST_DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    TEST_DIR.with(|dir| dir.path().to_owned())
+}
+
+#[cfg(not(test))]
 pub fn get_config_dir() -> PathBuf {
     // 1. Try system data directory (e.g. ~/Library/Application Support/MacDrop on macOS)
     if let Some(mut dir) = dirs::data_dir() {
@@ -126,35 +135,26 @@ pub fn get_default_device_name() -> String {
     }
 }
 
-pub fn load_config() -> AppConfig {
+pub fn load_config() -> std::io::Result<AppConfig> {
     let dir = get_config_dir();
-    if !dir.exists() {
-        let _ = fs::create_dir_all(&dir);
-    }
-
+    fs::create_dir_all(&dir)?;
     let file_path = get_config_file_path();
-    if file_path.exists() {
-        if let Ok(content) = fs::read_to_string(&file_path) {
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
-                // Migrate legacy 8384 port to 52520
-                let mut migrated = false;
-                if cfg.api_port == 8384 {
-                    cfg.api_port = 52520;
-                    migrated = true;
-                }
-                if migrated {
-                    save_config(&cfg);
-                }
-
-                // Ensure target folder exists
-                if !Path::new(&cfg.target_folder).exists() {
-                    let _ = fs::create_dir_all(&cfg.target_folder);
-                }
-                return cfg;
+    if file_path.try_exists()? {
+        let content = fs::read(&file_path)?;
+        if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&content) {
+            cfg.wan_ip = None;
+            if cfg.api_port == 8384 {
+                cfg.api_port = 52520;
+                try_save_config(&cfg)?;
             }
+            let _ = fs::create_dir_all(&cfg.target_folder);
+            return Ok(cfg);
         }
+        // Preserve damaged or incompatible settings before generating defaults.
+        let backup = dir.join(format!("settings-{}.bak", uuid::Uuid::new_v4()));
+        fs::rename(&file_path, &backup)?;
+        eprintln!("Unreadable settings saved to {}", backup.display());
     }
-
     // Default configuration if no valid settings.json found
     let default_target = get_default_folder();
     if !Path::new(&default_target).exists() {
@@ -171,29 +171,51 @@ pub fn load_config() -> AppConfig {
         paired_devices: Vec::new(),
         api_port: 52520,
         api_key: generate_random_key(32),
-        upnp_enabled: Some(true),
+        upnp_enabled: Some(false),
         wan_ip: None,
         custom_remote_host: None,
     };
 
-    save_config(&config);
-    config
+    try_save_config(&config)?;
+    Ok(config)
 }
 
 pub fn save_config(config: &AppConfig) {
+    if let Err(error) = try_save_config(config) {
+        log::error!("Failed to save MacDrop settings: {error}");
+    }
+}
+
+pub fn try_save_config(config: &AppConfig) -> std::io::Result<()> {
     let dir = get_config_dir();
-    if !dir.exists() {
-        let _ = fs::create_dir_all(&dir);
-    }
-    let file_path = get_config_file_path();
-    if let Ok(json) = serde_json::to_string_pretty(config) {
-        let _ = fs::write(file_path, json);
-    }
+    fs::create_dir_all(&dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), config)?;
+    temp.as_file().sync_all()?;
+    temp.persist(get_config_file_path()).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrate_legacy_settings_without_losing_pairing() {
+        let dir = get_config_dir();
+        let old = serde_json::json!({
+            "targetFolder":dir.join("inbox"),"autoStart":false,"notifications":true,
+            "deviceId":"MAC-1234","deviceName":"Mac","apiPort":8384,"apiKey":"fixture",
+            "pairedDevices":[{"id":"PC-1234","originalName":"Test","customName":"Office",
+             "ip":"127.0.0.1","port":52520,"pairedAt":"today","lastSeen":1,"authToken":"fixture"}]
+        });
+        fs::write(get_config_file_path(),old.to_string()).unwrap();
+        let cfg = load_config().unwrap();
+        assert_eq!(cfg.api_port,52520);
+        assert_eq!(cfg.paired_devices[0].auth_token.as_deref(),Some("fixture"));
+        assert!(cfg.paired_devices[0].tls_certificate.is_none());
+        assert_eq!(load_config().unwrap().paired_devices[0].custom_name,"Office");
+    }
 
     #[test]
     fn test_generate_random_key_length() {
@@ -240,7 +262,7 @@ mod tests {
             }],
             api_port: 52520,
             api_key: "abc123".to_string(),
-            upnp_enabled: Some(true),
+            upnp_enabled: Some(false),
             wan_ip: None,
             custom_remote_host: None,
         };

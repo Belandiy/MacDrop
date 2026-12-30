@@ -43,6 +43,7 @@ pub struct LogEntry {
 #[derive(Clone)]
 pub struct AppLogger {
     buffer: Arc<Mutex<Vec<LogEntry>>>,
+    pub handle: Arc<std::sync::OnceLock<tauri::AppHandle>>,
     counter: Arc<AtomicU64>,
     max_buffer_size: usize,
     max_file_size_bytes: u64,
@@ -52,6 +53,7 @@ impl AppLogger {
     pub fn new() -> Self {
         let logger = Self {
             buffer: Arc::new(Mutex::new(Vec::with_capacity(1000))),
+            handle: Default::default(),
             counter: Arc::new(AtomicU64::new(0)),
             max_buffer_size: 1000,
             max_file_size_bytes: 5 * 1024 * 1024,
@@ -119,6 +121,10 @@ impl AppLogger {
 
         // Append to file
         self.append_to_file(&entry);
+        if let Some(app) = self.handle.get() {
+            use tauri::Emitter;
+            let _ = app.emit("new-log-entry", &entry);
+        }
 
         entry
     }

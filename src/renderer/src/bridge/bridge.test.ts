@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { initTauriBridge, isTauri, isElectron } from './index';
+import { initTauriBridge, isTauri } from './index';
 
 describe('Tauri Compatibility Bridge', () => {
   beforeEach(() => {
@@ -14,17 +14,10 @@ describe('Tauri Compatibility Bridge', () => {
 
   it('detects runtime environment correctly', () => {
     expect(isTauri()).toBe(false);
-    expect(isElectron()).toBe(false);
 
     // @ts-ignore
     window.__TAURI_INTERNALS__ = {};
     expect(isTauri()).toBe(true);
-
-    // @ts-ignore
-    delete window.__TAURI_INTERNALS__;
-    // @ts-ignore
-    window.macdrop = {} as any;
-    expect(isElectron()).toBe(true);
   });
 
   it('initializes bridgeApi with startDragging method', async () => {

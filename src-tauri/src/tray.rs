@@ -31,6 +31,7 @@ pub fn setup_tray(app: &AppHandle, state: Arc<EngineState>) -> Result<(), Box<dy
             match event.id.as_ref() {
                 "show" => {
                     if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.unminimize();
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
@@ -61,9 +62,10 @@ pub fn setup_tray(app: &AppHandle, state: Arc<EngineState>) -> Result<(), Box<dy
                 let app = tray.app_handle();
                 if let Some(win) = app.get_webview_window("main") {
                     let is_visible = win.is_visible().unwrap_or(false);
-                    if is_visible {
+                    if is_visible && !win.is_minimized().unwrap_or(false) {
                         let _ = win.hide();
                     } else {
+                        let _ = win.unminimize();
                         let _ = win.show();
                         let _ = win.set_focus();
                     }

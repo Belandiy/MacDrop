@@ -19,7 +19,7 @@ interface TransferItem {
   size: number;
   timestamp: number;
   direction: 'incoming' | 'outgoing';
-  status: 'completed' | 'failed';
+  status: 'completed' | 'failed' | 'cancelled' | 'active';
   peerDeviceId?: string;
   peerName?: string;
 }
@@ -45,12 +45,12 @@ export const DeviceHistoryModal: React.FC<DeviceHistoryModalProps> = ({
 }) => {
   const { t } = useTranslation();
   const [history, setHistory] = useState<TransferItem[]>([]);
-  const [filter, setFilter] = useState<'all' | 'incoming' | 'outgoing'>('all');
+  const [filter, setFilter] = useState<'all' | 'incoming' | 'outgoing' | 'active' | 'completed'>('all');
   const [isLoading, setIsLoading] = useState(false);
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (silent = false) => {
     if (!device || !window.macdrop?.getDeviceHistory) return;
-    setIsLoading(true);
+    if (!silent) setIsLoading(true);
     try {
       const items = await window.macdrop.getDeviceHistory(device.id);
       if (items) {
@@ -66,6 +66,8 @@ export const DeviceHistoryModal: React.FC<DeviceHistoryModalProps> = ({
   useEffect(() => {
     if (isOpen && device) {
       loadHistory();
+      const interval = window.setInterval(() => loadHistory(true), 1000);
+      return () => window.clearInterval(interval);
     }
   }, [isOpen, device, loadHistory]);
 
@@ -96,6 +98,7 @@ export const DeviceHistoryModal: React.FC<DeviceHistoryModalProps> = ({
     nameLower.includes('notebook');
 
   const filteredHistory = history.filter((item) => {
+    if (filter === 'active' || filter === 'completed') return item.status === filter;
     if (filter === 'incoming') return item.direction === 'incoming';
     if (filter === 'outgoing') return item.direction === 'outgoing';
     return true;
@@ -163,37 +166,19 @@ export const DeviceHistoryModal: React.FC<DeviceHistoryModalProps> = ({
 
         {/* Sub-toolbar: Segmented Filter & Count */}
         <div className="px-3.5 py-2 bg-black/20 border-b border-white/[0.08] flex items-center justify-between">
-          <div className="inline-flex p-0.5 rounded-[6px] bg-black/30 border border-white/[0.08] text-[11px]">
-            <button
-              onClick={() => setFilter('all')}
-              className={`px-2 py-0.5 rounded-[4px] font-medium transition-colors cursor-pointer ${
-                filter === 'all'
-                  ? 'bg-white/[0.14] text-white shadow-sm border border-white/[0.08]'
-                  : 'text-[#8E8E93] hover:text-[#E5E5EA]'
-              }`}
-            >
-              {t('transfers.all')} ({history.length})
-            </button>
-            <button
-              onClick={() => setFilter('incoming')}
-              className={`px-2 py-0.5 rounded-[4px] font-medium transition-colors cursor-pointer ${
-                filter === 'incoming'
-                  ? 'bg-white/[0.14] text-white shadow-sm border border-white/[0.08]'
-                  : 'text-[#8E8E93] hover:text-[#E5E5EA]'
-              }`}
-            >
-              {t('devices.incoming')}
-            </button>
-            <button
-              onClick={() => setFilter('outgoing')}
-              className={`px-2 py-0.5 rounded-[4px] font-medium transition-colors cursor-pointer ${
-                filter === 'outgoing'
-                  ? 'bg-white/[0.14] text-white shadow-sm border border-white/[0.08]'
-                  : 'text-[#8E8E93] hover:text-[#E5E5EA]'
-              }`}
-            >
-              {t('devices.outgoing')}
-            </button>
+          <div className="inline-flex flex-wrap p-0.5 rounded-[6px] bg-black/30 border border-white/[0.08] text-[11px]">
+            {([
+              ['all', t('transfers.all') + ' (' + history.length + ')'],
+              ['active', t('transfers.active')],
+              ['completed', t('transfers.completed')],
+              ['incoming', t('devices.incoming')],
+              ['outgoing', t('devices.outgoing')]
+            ] as const).map(([key, label]) => (
+              <button key={key} onClick={() => setFilter(key)} aria-pressed={filter === key}
+                className="px-1.5 py-1 rounded font-medium text-[#8E8E93] hover:text-white aria-pressed:bg-white/15 aria-pressed:text-white">
+                {label}
+              </button>
+            ))}
           </div>
 
           <button
@@ -225,11 +210,12 @@ export const DeviceHistoryModal: React.FC<DeviceHistoryModalProps> = ({
             filteredHistory.map((item) => {
               const isIncoming = item.direction === 'incoming';
               const isFailed = item.status === 'failed';
+              const canOpen = isIncoming && item.status === 'completed';
 
               return (
                 <div
                   key={item.id}
-                  onClick={() => handleOpenFile(item.filename)}
+                  onClick={canOpen ? () => handleOpenFile(item.filename) : undefined}
                   className="flex items-center justify-between p-2 rounded-[6px] hover:bg-white/[0.05] border border-transparent hover:border-white/[0.08] transition-colors cursor-pointer group"
                 >
                   <div className="flex items-center gap-2.5 min-w-0 pr-2">
@@ -263,7 +249,9 @@ export const DeviceHistoryModal: React.FC<DeviceHistoryModalProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    {isFailed ? (
+                    {item.status === 'active' || item.status === 'cancelled' ? (
+                      <span className="text-[10px] text-[#8E8E93]">{t('history.' + item.status + 'Label')}</span>
+                    ) : isFailed ? (
                       <span className="flex items-center gap-1 text-[10px] text-[#FF453A]">
                         <AlertCircle className="w-3 h-3" />
                         <span>{t('history.failed')}</span>
@@ -275,12 +263,12 @@ export const DeviceHistoryModal: React.FC<DeviceHistoryModalProps> = ({
                       </span>
                     )}
 
-                    <span
+                    {canOpen && <span
                       title={t('devices.showInFolder')}
                       className="text-[#8E8E93] group-hover:text-white transition-colors p-1"
                     >
                       <FileText className="w-3.5 h-3.5" />
-                    </span>
+                    </span>}
                   </div>
                 </div>
               );

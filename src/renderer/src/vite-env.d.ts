@@ -47,6 +47,7 @@ export interface MacDropApi {
   onProgressUpdate: (callback: (progress: any) => void) => () => void;
   platform: string;
   version: string;
+  setUpnpEnabled: (enable: boolean) => Promise<import("./components/settings/UpnpStatusSection").UpnpStatus>;
   getUpnpStatus: () => Promise<any>;
   checkForUpdates: () => Promise<any>;
   installUpdate: () => Promise<void>;

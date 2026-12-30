@@ -44,7 +44,10 @@ export const NativeDropZone: React.FC<NativeDropZoneProps> = ({
     onHoveredTargetChange
   });
 
-  const isTargetRemote = activeTarget?.connectionMode === 'remote';
+  const statusColor = (device: PairedDevice) => {
+    if (device.connectionMode === 'offline') return 'bg-[#8E8E93]';
+    return device.connectionMode === 'remote' ? 'bg-[#007AFF]' : 'bg-[#34C759]';
+  };
 
   // Device helper functions
   const isMacDevice = (d: PairedDevice) =>
@@ -56,9 +59,9 @@ export const NativeDropZone: React.FC<NativeDropZoneProps> = ({
       return `${d.remoteIp || d.ip || 'Remote'} • P2P`;
     }
     if (d.connectionMode === 'offline') {
-      return t('devices.offline');
+      return d.ip || '—';
     }
-    return `${d.ip || '192.168.1.x'} • 0.8ms`;
+    return isMobileDevice(d) ? 'Web Drop' : d.ip || 'LAN';
   };
 
   return (
@@ -79,7 +82,7 @@ export const NativeDropZone: React.FC<NativeDropZoneProps> = ({
             {activeTarget && (
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  isTargetRemote ? 'bg-[#007AFF]' : 'bg-[#34C759]'
+                  statusColor(activeTarget)
                 }`}
               />
             )}
@@ -232,10 +235,10 @@ export const NativeDropZone: React.FC<NativeDropZoneProps> = ({
                     }`}>
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          isRemote ? 'bg-[#007AFF]' : 'bg-[#34C759]'
+                          statusColor(device)
                         }`}
                       />
-                      <span>{isRemote ? 'P2P' : 'LAN'}</span>
+                      <span>{device.connectionMode === 'offline' ? t('devices.offline') : isRemote ? 'P2P' : 'LAN'}</span>
                     </div>
                   </div>
 

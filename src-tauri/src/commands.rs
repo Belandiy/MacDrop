@@ -19,34 +19,30 @@ pub async fn save_config(
     state: State<'_, Arc<EngineState>>,
     config: serde_json::Value,
 ) -> Result<AppConfig, String> {
-    let mut autostart_changed: Option<bool> = None;
-    let mut cfg = state.config.write().await;
-    if let Ok(incoming) = serde_json::from_value::<AppConfig>(config.clone()) {
-        if cfg.auto_start != incoming.auto_start {
-            autostart_changed = Some(incoming.auto_start);
-        }
-        *cfg = incoming;
-    } else if let serde_json::Value::Object(map) = config {
-        if let Some(val) = map.get("targetFolder").and_then(|v| v.as_str()) {
-            cfg.target_folder = val.to_string();
-        }
-        if let Some(val) = map.get("autoStart").and_then(|v| v.as_bool()) {
-            if cfg.auto_start != val {
-                autostart_changed = Some(val);
-            }
-            cfg.auto_start = val;
-        }
-        if let Some(val) = map.get("notifications").and_then(|v| v.as_bool()) {
-            cfg.notifications = val;
-        }
-        if let Some(val) = map.get("language").and_then(|v| v.as_str()) {
-            cfg.language = Some(val.to_string());
-        }
+    let map = config.as_object().ok_or("Invalid settings")?;
+    let folder = map.get("targetFolder").and_then(Value::as_str);
+    if let Some(path) = folder {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() { return Err("Укажите полный путь к папке".into()); }
+        tempfile::NamedTempFile::new_in(path).map_err(|e| format!("Нет доступа к папке: {e}"))?;
     }
-    crate::config::save_config(&cfg);
-    if let Some(enable) = autostart_changed {
-        let _ = crate::autostart::set_system_autostart(enable);
+    // UI snapshots may contain stale pairing data or the virtual phone.
+    let mut current = state.config.write().await;
+    let mut cfg = current.clone();
+    if let Some(path) = folder { cfg.target_folder = path.into(); }
+    if let Some(value) = map.get("notifications").and_then(Value::as_bool) { cfg.notifications = value; }
+    if let Some(value) = map.get("language").and_then(Value::as_str) { cfg.language = Some(value.into()); }
+    if let Some(value) = map.get("autoStart").and_then(Value::as_bool) {
+        if value != current.auto_start { crate::autostart::set_system_autostart(value)?; }
+        cfg.auto_start = value;
     }
+    if let Err(error) = crate::config::try_save_config(&cfg) {
+        if cfg.auto_start != current.auto_start {
+            let _ = crate::autostart::set_system_autostart(current.auto_start);
+        }
+        return Err(error.to_string());
+    }
+    *current = cfg.clone();
     state.logger.info("Config", "Configuration saved", None);
     Ok(cfg.clone())
 }
@@ -111,8 +107,9 @@ pub async fn open_file(
 ) -> Result<bool, String> {
     let target = {
         let cfg = state.config.read().await;
-        let mut path = PathBuf::from(&cfg.target_folder);
-        path.push(&filename);
+        let root = PathBuf::from(&cfg.target_folder).canonicalize().map_err(|e| e.to_string())?;
+        let path = root.join(&filename).canonicalize().map_err(|e| e.to_string())?;
+        if !path.starts_with(&root) || !path.is_file() { return Err("Invalid file path".into()); }
         path
     };
     if let Err(e) = open::that(&target) {
@@ -238,21 +235,17 @@ pub async fn pair_device(
     let mut target_ip = String::new();
     let mut target_port: u16 = 52520;
 
-    // Check if input is formatted as IP or IP:port
     if has_explicit_port {
-        let parts: Vec<&str> = clean.split(':').collect();
-        if let Ok(ip) = parts[0].parse::<std::net::IpAddr>() {
-            target_ip = ip.to_string();
-            if parts.len() > 1 {
-                if let Ok(p) = parts[1].parse::<u16>() {
-                    target_port = p;
-                }
-            }
-        }
-    } else if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        let addr = clean.parse::<std::net::SocketAddrV4>().map_err(|_| "Неверный IPv4-адрес или порт")?;
+        if addr.port() == 0 { return Err("Неверный порт".into()); }
+        target_ip = addr.ip().to_string();
+        target_port = addr.port();
+    } else if let Ok(ip) = clean.parse::<std::net::Ipv4Addr>() {
         target_ip = ip.to_string();
     } else if clean.eq_ignore_ascii_case("localhost") {
         target_ip = "127.0.0.1".to_string();
+    } else if clean.is_empty() || clean.contains('/') || (clean.contains('.') && clean.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+        return Err("Неверный адрес устройства".into());
     }
 
     // If port was NOT explicitly specified, check if this IP is known in discovered_peers or paired_devices!
@@ -296,7 +289,7 @@ pub async fn pair_device(
         }
     }
 
-    // If not in cache, actively trigger fast subnet probe (matching Electron)
+    // If not in cache, actively trigger fast subnet probe
     if target_ip.is_empty() {
         state.logger.info("Pairing", &format!("Device \"{}\" not in UDP discovery cache. Scanning local subnet...", clean), None);
         crate::discovery::probe_subnet(state.inner().clone()).await;
@@ -369,7 +362,7 @@ pub async fn pair_device(
                 .send()
         };
         let mut status = probe(target_port).await;
-        if status.is_err() && matches!(target_port, 52520 | 8384) {
+        if !has_explicit_port && status.is_err() && matches!(target_port, 52520 | 8384) {
             target_port = if target_port == 52520 { 8384 } else { 52520 };
             status = probe(target_port).await;
         }
@@ -446,7 +439,7 @@ pub async fn pair_device(
 
     // Automatic fallback between standard ports 52520 <-> 8384 if initial connection failed and was not a timeout
     if resp.is_err() && !resp.as_ref().err().map(|e| e.is_timeout()).unwrap_or(false) {
-        if certificate.is_none() && (actual_port == 52520 || actual_port == 8384) {
+        if !has_explicit_port && certificate.is_none() && (actual_port == 52520 || actual_port == 8384) {
             let fallback_port = if actual_port == 52520 { 8384 } else { 52520 };
             let fallback_url = format!("http://{}:{}/api/pair", target_ip, fallback_port);
             state.logger.info("Pairing", &format!("Handshake on port {} failed, attempting fallback port {}:{}", actual_port, target_ip, fallback_port), None);
@@ -492,8 +485,8 @@ pub async fn pair_device(
             custom_name: peer_device_name.clone(),
             ip: target_ip.clone(),
             port: actual_port,
-            remote_ip: None,
-            remote_port: None,
+            remote_ip: body["wanIp"].as_str().and_then(|v| v.parse::<std::net::Ipv4Addr>().ok()).map(|ip| ip.to_string()),
+            remote_port: Some(if certificate.is_some() { crate::secure::PORT } else { actual_port }),
             paired_at: chrono_like_now(),
             last_seen: now,
             receive_enabled: Some(true),
@@ -512,6 +505,10 @@ pub async fn pair_device(
                 existing.tls_certificate = paired_peer.tls_certificate.clone();
                 existing.ip = target_ip.clone();
                 existing.port = actual_port;
+                if body.get("wanIp").is_some() {
+                    existing.remote_ip = paired_peer.remote_ip.clone();
+                    existing.remote_port = paired_peer.remote_port;
+                }
                 existing.original_name = peer_device_name.clone();
                 existing.auth_token = paired_peer.auth_token.clone();
                 existing.last_seen = now;
@@ -565,6 +562,10 @@ pub async fn unpair_device(
     state: State<'_, Arc<EngineState>>,
     device_id: Option<String>,
 ) -> Result<bool, String> {
+    if device_id.as_deref() == Some("mobile-web") {
+        state.regenerate_mobile_session_token().await;
+        return Ok(true);
+    }
     {
         let mut cfg = state.config.write().await;
         if let Some(id) = &device_id {
@@ -639,11 +640,13 @@ pub async fn get_device_history(
     device_id: String,
 ) -> Result<Vec<HistoryEntry>, String> {
     let history = state.history.read().await;
-    let filtered: Vec<HistoryEntry> = history
+    let mut filtered: Vec<HistoryEntry> = history
         .iter()
         .filter(|h| h.peer_device_id == device_id)
         .cloned()
         .collect();
+    filtered.extend(state.running.lock().unwrap().values().filter(|h| h.peer_device_id == device_id).cloned());
+    filtered.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp));
     Ok(filtered)
 }
 
@@ -652,12 +655,7 @@ pub async fn toggle_autostart(
     state: State<'_, Arc<EngineState>>,
     enable: bool,
 ) -> Result<bool, String> {
-    let mut cfg = state.config.write().await;
-    cfg.auto_start = enable;
-    crate::config::save_config(&cfg);
-    drop(cfg);
-
-    let _ = crate::autostart::set_system_autostart(enable);
+    save_config(state, serde_json::json!({"autoStart":enable})).await?;
     Ok(true)
 }
 
@@ -885,34 +883,10 @@ pub async fn send_dropped_files(
         target_device_id.clone(),
     );
 
-    // Queue files for mobile transfer as well
-    let queue_paths = if target_device_id.as_deref() == Some("mobile-web") {
-        &[][..] // The mobile branch queues the prepared ZIP or original file.
-    } else {
-        file_paths.as_slice()
-    };
-    if !queue_paths.is_empty() { state.mobile_token().await; }
-    for p in queue_paths {
-        let path_obj = std::path::Path::new(p);
-        if let Ok(meta) = std::fs::metadata(path_obj) {
-            let fname = path_obj
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-                .to_string();
-            let mut q = state.mobile_queue.write().await;
-            q.retain(|i| i.filename != fname);
-            q.push(crate::engine::MobileFileQueueItem {
-                archive: None,
-                filename: fname,
-                path: p.clone(),
-                size: meta.len(),
-                mtime_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64,
-            });
-        }
+    // Only the explicit mobile-web destination may publish files to AirBridge.
+    if file_paths.is_empty() { return Err("Не выбраны файлы".into()); }
+    for path in &file_paths {
+        tokio::fs::metadata(path).await.map_err(|e| format!("{path}: {e}"))?;
     }
 
     // Trigger peer network transfer in background task

@@ -22,15 +22,34 @@ pub fn set_system_autostart(enable: bool) -> Result<(), String> {
         let plist_content = generate_launch_agent_plist(&exe_path);
         std::fs::write(&plist_path, plist_content).map_err(|e| e.to_string())?;
     } else if plist_path.exists() {
-        let _ = std::fs::remove_file(&plist_path);
+        std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
     }
 
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn set_system_autostart(_enable: bool) -> Result<(), String> {
-    Ok(())
+#[cfg(target_os = "windows")]
+pub fn set_system_autostart(enable: bool) -> Result<(), String> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .map_err(|e| e.to_string())?;
+    if enable {
+        let path = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = format!(r#""{}""#, path.display());
+        key.set_value("MacDrop", &command).map_err(|e| e.to_string())
+    } else {
+        match key.delete_value("MacDrop") {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn set_system_autostart(_: bool) -> Result<(), String> {
+    Err("Autostart is supported on macOS and Windows only".into())
 }
 
 /// Generates valid launchd plist content for LaunchAgent.
@@ -53,7 +72,7 @@ pub fn generate_launch_agent_plist(exe_path: &str) -> String {
 </dict>
 </plist>
 "#,
-        exe_path
+        exe_path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
     )
 }
 

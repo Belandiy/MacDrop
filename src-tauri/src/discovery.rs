@@ -86,7 +86,24 @@ pub async fn start_peer_discovery(state: Arc<EngineState>) {
     let broadcast_socket = socket.clone();
     let broadcast_state = state.clone();
     tokio::spawn(async move {
+        let mut previous = get_broadcast_addrs();
         loop {
+            let current = get_broadcast_addrs();
+            if current != previous {
+                previous = current.clone();
+                broadcast_state.discovered_peers.write().await.clear();
+                {
+                    let mut cfg = broadcast_state.config.write().await;
+                    for peer in &mut cfg.paired_devices {
+                        peer.connection_mode = Some("offline".into());
+                        peer.last_seen = 0;
+                    }
+                }
+                if let Some(app) = broadcast_state.app_handle.read().await.as_ref() {
+                    let _ = app.emit("peers-update", Vec::<DiscoveredPeer>::new());
+                }
+                broadcast_state.emit_status_changed().await;
+            }
             let (device_id, device_name, port) = {
                 let cfg = broadcast_state.config.read().await;
                 (cfg.device_id.clone(), cfg.device_name.clone(), cfg.api_port)
@@ -102,7 +119,7 @@ pub async fn start_peer_discovery(state: Arc<EngineState>) {
             };
 
             if let Ok(json) = serde_json::to_string(&msg) {
-                for bcast in get_broadcast_addrs() {
+                for bcast in current {
                     let _ = broadcast_socket.send_to(json.as_bytes(), bcast).await;
                 }
             }
@@ -164,6 +181,8 @@ pub async fn start_peer_discovery(state: Arc<EngineState>) {
                             let ping_url = format!("http://{}:{}/api/ping", d_ip, d_port);
                             if let Ok(resp) = c.get(&ping_url).send().await {
                                 if resp.status().is_success() {
+                                    let Ok(body) = resp.json::<serde_json::Value>().await else { continue };
+                                    if body["deviceId"].as_str() != Some(d_id.as_str()) { continue; }
                                     let mut cfg = prune_state.config.write().await;
                                     if let Some(d) = cfg.paired_devices.iter_mut().find(|d| d.id == d_id) {
                                         d.last_seen = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
@@ -239,6 +258,7 @@ pub async fn start_peer_discovery(state: Arc<EngineState>) {
                             let mut paired = false;
                             if let Some(p) = cfg.paired_devices.iter_mut().find(|d| d.id == msg.device_id) {
                                 paired = true;
+                                status_changed = p.ip != clean_ip || p.port != msg.port;
                                 p.ip = clean_ip.clone();
                                 p.port = msg.port;
                                 p.last_seen = now;

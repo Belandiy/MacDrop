@@ -10,7 +10,7 @@ describe('UpdatesSection', () => {
 
     render(
       <UpdatesSection
-        updateState={{ status: 'idle' }}
+        updateState={{ status: 'not-available' }}
         onCheckForUpdates={onCheck}
         onInstallUpdate={onInstall}
         appVersion="2.2.1"
@@ -26,6 +26,12 @@ describe('UpdatesSection', () => {
       fireEvent.click(checkBtn);
     });
     expect(onCheck).toHaveBeenCalled();
+  });
+
+  it('does not report an unchecked build as current', () => {
+    render(<UpdatesSection updateState={{status: 'idle'}} onCheckForUpdates={vi.fn()}
+      onInstallUpdate={vi.fn()} appVersion="2.3.6" platform="darwin" />);
+    expect(screen.queryByText(/У вас установлена последняя версия/i)).toBeNull();
   });
 
   it('renders downloading state with explicit percentage and stats', () => {

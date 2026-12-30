@@ -11,7 +11,10 @@ use tokio_util::sync::CancellationToken;
 
 // The UI displays one transfer. Keep concurrent requests independently cancellable.
 pub type Active = Arc<Mutex<Vec<Arc<CancellationToken>>>>;
+pub type Running = Arc<Mutex<std::collections::HashMap<String, crate::engine::HistoryEntry>>>;
 pub struct Progress {
+    running: Running,
+    id: String,
     active: Active,
     pub cancel: Arc<CancellationToken>,
     handle: Option<tauri::AppHandle>,
@@ -25,7 +28,27 @@ impl Progress {
         let cancel = Arc::new(CancellationToken::new());
         let active = state.active.clone();
         active.lock().unwrap().push(cancel.clone());
+        let id = uuid::Uuid::new_v4().to_string();
+        let running = state.running.clone();
+        running.lock().unwrap().insert(
+            id.clone(),
+            crate::engine::HistoryEntry {
+                id: id.clone(),
+                filename: data.filename.clone(),
+                size: data.total_bytes,
+                timestamp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+                direction: data.direction.clone(),
+                status: "active".into(),
+                peer_device_id: data.peer_device_id.clone(),
+                peer_name: data.peer_name.clone(),
+            },
+        );
         let p = Self {
+            running,
+            id,
             active,
             cancel,
             handle,
@@ -51,6 +74,9 @@ impl Progress {
     }
     pub fn set_total(&mut self, size: u64) {
         self.data.total_bytes = size;
+        if let Some(item) = self.running.lock().unwrap().get_mut(&self.id) {
+            item.size = size;
+        }
     }
     pub fn reset(&mut self) {
         self.count = Counter::default();
@@ -108,6 +134,7 @@ impl Progress {
 }
 impl Drop for Progress {
     fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.id);
         self.cancel.cancel();
         let mut active = self.active.lock().unwrap();
         let visible = active.last().is_some_and(|c| Arc::ptr_eq(c, &self.cancel));
