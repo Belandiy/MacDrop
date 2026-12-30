@@ -1,3 +1,9 @@
+// Tauri links its manifest only into binaries. The library test harness
+// also imports TaskDialogIndirect and needs Common Controls v6 at startup.
+#[cfg(all(test, target_os = "windows", target_env = "msvc"))]
+#[link(name = "resource")]
+unsafe extern "C" {}
+
 mod router;
 mod updates;
 pub mod autostart;
