@@ -1,0 +1,38 @@
+name: Windows Electron migration
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src-tauri/nsis-hooks.nsi'
+      - 'scripts/test-windows-migration.ps1'
+      - '.github/workflows/windows-migration.yml'
+permissions:
+  contents: read
+jobs:
+  migrate:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - name: Package the released Tauri binary with current installer hooks
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/target/release
+          $bin = 'src-tauri/target/release/macdrop.exe'
+          Invoke-WebRequest 'https://github.com/Belandiy/MacDrop/releases/download/v2.4.0/MacDrop-2.4.0-portable.exe' -OutFile $bin
+          if ((Get-FileHash $bin).Hash -ne 'e9b8654c9cfadd5882b62434c1e74c001f0371408c6c02a493babf13f56cdb5e') { throw 'Unexpected Tauri executable' }
+          Set-Content legacy-test.json '{"version":"2.4.0"}'
+          npm run tauri -- bundle --config legacy-test.json --bundles nsis --no-sign --no-binary-patching
+      - run: ./scripts/test-windows-migration.ps1
+        env:
+          MD_RUNNER: ${{ runner.environment }}
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-migration
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
