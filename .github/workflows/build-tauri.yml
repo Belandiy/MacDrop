@@ -75,7 +75,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            bundles: app
+            bundles: app,dmg
           - os: windows-latest
             bundles: nsis
     runs-on: ${{ matrix.os }}
