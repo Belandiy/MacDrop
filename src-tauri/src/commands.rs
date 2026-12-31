@@ -42,6 +42,10 @@ pub async fn save_config(
         }
         return Err(error.to_string());
     }
+    #[cfg(target_os = "macos")]
+    if cfg.notifications && !current.notifications {
+        crate::notifications::enable();
+    }
     *current = cfg.clone();
     state.logger.info("Config", "Configuration saved", None);
     Ok(cfg.clone())

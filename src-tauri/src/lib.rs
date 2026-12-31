@@ -14,6 +14,8 @@ pub mod engine;
 #[cfg(target_os = "windows")]
 pub mod firewall;
 pub mod logger;
+#[cfg(target_os = "macos")]
+mod notifications;
 pub mod mobile_web;
 pub mod net_utils;
 pub mod transfer;
@@ -65,6 +67,10 @@ pub fn run() {
             move |app| {
                 state_for_setup.set_app_handle(app.handle().clone());
                 app.manage(state_for_setup.clone());
+                #[cfg(target_os = "macos")]
+                if state_for_setup.config.try_read().is_ok_and(|cfg| cfg.notifications) {
+                    notifications::enable();
+                }
                 // On Windows, ensure firewall rules exist for UDP discovery and TCP HTTP API
                 #[cfg(target_os = "windows")]
                 {

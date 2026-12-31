@@ -936,18 +936,7 @@ fn upload_response(saved: &crate::receipts::Receipt, replay: bool) -> Response {
 
 pub fn show_desktop_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
-    {
-        let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            escaped_body, escaped_title
-        );
-        let _ = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .spawn();
-    }
+    crate::notifications::show(title.strip_prefix("MacDrop: ").unwrap_or(title), body);
 
     #[cfg(not(target_os = "macos"))]
     {

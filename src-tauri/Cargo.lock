@@ -2651,6 +2651,7 @@ version = "2.3.6"
 dependencies = [
  "axum",
  "axum-server",
+ "cc",
  "dirs 6.0.0",
  "fs2",
  "futures-util",
