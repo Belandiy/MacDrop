@@ -9,6 +9,13 @@ export function useAppLogic() {
     targetFolder: window.macdrop?.platform === 'darwin' ? '~/MacDrop' : 'MacDrop',
     autoStart: true,
     notifications: true,
+    language: (() => {
+      try {
+        return (localStorage.getItem('macdrop_language') as 'ru' | 'en') || 'ru';
+      } catch {
+        return 'ru';
+      }
+    })(),
     deviceId: 'DEVICE',
     deviceName: 'MacDrop',
     pairedDevices: []
@@ -16,13 +23,21 @@ export function useAppLogic() {
 
   const [status, setStatus] = useState<any>({
     isConnected: false,
-    pairedDevices: [],
+    pairedDevices: undefined,
     currentProgress: null,
     recentHistory: []
   });
 
   const [selectedDevice, setSelectedDevice] = useState<PairedDevice | null>(null);
   const [isPairingOpen, setIsPairingOpen] = useState(false);
+  const [repairId, setRepairId] = useState<string | null>(null);
+  useEffect(() => window.macdrop?.onPairingRequired?.((id) => {
+    setRepairId(id);
+    setIsPairingOpen(true);
+  }), []);
+  useEffect(() => {
+    if (!isPairingOpen) setRepairId(null);
+  }, [isPairingOpen]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [updateState, setUpdateState] = useState<UpdateStateInfo>({ status: 'idle' });
@@ -38,7 +53,7 @@ export function useAppLogic() {
   });
 
   const platform = window.macdrop?.platform || 'win32';
-  const devicesRaw = config.pairedDevices || status.pairedDevices || [];
+  const devicesRaw = status.pairedDevices ?? config.pairedDevices ?? [];
   // Stabilize reference — only changes when actual device data changes
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const devices: PairedDevice[] = useMemo(() => devicesRaw, [JSON.stringify(devicesRaw)]);
@@ -50,7 +65,7 @@ export function useAppLogic() {
       });
 
       window.macdrop.getStatus().then((st) => {
-        if (st) setStatus(st);
+        if (st) setStatus((prev: any) => ({ ...st, currentProgress: prev.currentProgress }));
       });
 
       const unsubStatus = window.macdrop.onStatusUpdate((newStatus) => {
@@ -173,8 +188,11 @@ export function useAppLogic() {
     if (window.macdrop) {
       const folder = await window.macdrop.selectFolder();
       if (folder) {
-        const updated = await window.macdrop.saveConfig({ targetFolder: folder });
-        setConfig(updated);
+        try {
+          setConfig(await window.macdrop.saveConfig({ targetFolder: folder }));
+        } catch (error) {
+          window.alert(String(error));
+        }
       }
     }
   }, []);
@@ -189,29 +207,41 @@ export function useAppLogic() {
     if (window.macdrop && filePaths.length > 0) {
       try {
         const targetId = targetDeviceId || activeTargetDeviceId || (devices.length > 0 ? devices[0].id : undefined);
-        return await window.macdrop.sendDroppedFiles(filePaths, targetId);
+        await window.macdrop.sendDroppedFiles(filePaths, targetId);
       } catch (err) {
-        console.error('Failed to send dropped files:', err);
-        throw err;
+        window.alert(String(err));
       }
     }
-    return [];
   }, [activeTargetDeviceId, devices]);
 
   const handleToggleAutoStart = useCallback(async (enable: boolean) => {
     if (window.macdrop) {
-      await window.macdrop.toggleAutostart(enable);
-      const updated = await window.macdrop.saveConfig({ autoStart: enable });
-      setConfig(updated);
+      try {
+        setConfig(await window.macdrop.saveConfig({ autoStart: enable }));
+      } catch (error) {
+        window.alert(String(error));
+      }
     }
-  }, []);
+  }, [config]);
 
   const handleToggleNotifications = useCallback(async (enable: boolean) => {
     if (window.macdrop) {
       const updated = await window.macdrop.saveConfig({ notifications: enable });
       setConfig(updated);
     }
-  }, []);
+  }, [config]);
+
+  const handleSetLanguage = useCallback(async (lang: 'ru' | 'en') => {
+    try {
+      localStorage.setItem('macdrop_language', lang);
+    } catch {}
+    if (window.macdrop?.saveConfig) {
+      const updated = await window.macdrop.saveConfig({ language: lang });
+      setConfig(updated);
+    } else {
+      setConfig((prev: any) => ({ ...prev, language: lang }));
+    }
+  }, [config]);
 
   const handlePairWithCode = useCallback(async (code: string) => {
     if (window.macdrop) {
@@ -282,7 +312,12 @@ export function useAppLogic() {
   const handleCheckForUpdates = useCallback(async () => {
     if (window.macdrop?.checkForUpdates) {
       setUpdateState((prev) => ({ ...prev, status: 'checking', error: undefined }));
-      await window.macdrop.checkForUpdates();
+      try {
+        const result = await window.macdrop.checkForUpdates();
+        if (result) setUpdateState(result);
+      } catch (reason) {
+        setUpdateState({ status: 'error', error: String(reason) });
+      }
     }
   }, []);
 
@@ -307,11 +342,20 @@ export function useAppLogic() {
     window.macdrop?.pickAndSendFiles(effectiveTargetId);
   }, [activeTargetDeviceId, devices]);
 
+  const handleChooseFolder = useCallback((targetId?: string) => {
+    const effectiveTargetId =
+      targetId ||
+      activeTargetDeviceId ||
+      (devices.length > 0 ? devices[0].id : undefined);
+    window.macdrop?.pickAndSendFolder?.(effectiveTargetId);
+  }, [activeTargetDeviceId, devices]);
+
   return {
     config,
     status,
     selectedDevice,
     setSelectedDevice,
+    repairId,
     isPairingOpen,
     setIsPairingOpen,
     isSettingsOpen,
@@ -331,6 +375,7 @@ export function useAppLogic() {
     handleFilesDropped,
     handleToggleAutoStart,
     handleToggleNotifications,
+    handleSetLanguage,
     handlePairWithCode,
     handleUnpairDevice,
     handleDeviceUpdated,
@@ -339,6 +384,7 @@ export function useAppLogic() {
     handleOpenSettings,
     handleOpenPairing,
     handleChooseFiles,
+    handleChooseFolder,
     handleCheckForUpdates,
     handleInstallUpdate
   };

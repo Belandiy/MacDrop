@@ -36,6 +36,17 @@ describe('useSmoothProgress', () => {
     expect(result.current.isCompleted).toBe(false);
   });
 
+  it('hides a cancelled Tauri transfer without showing success', () => {
+    const { result, rerender } = renderHook(
+      (progress: ProgressData | null) => useSmoothProgress(progress),
+      { initialProps: { ...mockProgress, completed: false } as ProgressData | null }
+    );
+    rerender(null);
+    expect(result.current.isVisible).toBe(false);
+    expect(result.current.isCompleted).toBe(false);
+    expect(result.current.progress).toBeNull();
+  });
+
   it('should mark as completed and hide after delay when progress becomes null', () => {
     const { result, rerender } = renderHook(
       ({ progress }) => useSmoothProgress(progress, 800),

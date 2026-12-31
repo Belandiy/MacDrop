@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { ShieldAlert, Check, X, Laptop, Monitor, Clock } from 'lucide-react';
+import { useTranslation } from '../i18n';
 
 export interface PairingRequest {
   requestId: string;
@@ -15,75 +16,84 @@ interface PairingRequestModalProps {
 }
 
 const ProgressHeader: React.FC<{ timeLeft: number }> = ({ timeLeft }) => (
-  <div className="w-full bg-white/[0.06] h-1.5">
+  <div className="w-full bg-[#2C2C2E] h-1 overflow-hidden">
     <div
-      className="bg-gradient-to-r from-indigo-500 via-indigo-600 to-cyan-400 h-full transition-all duration-1000 ease-linear shadow-[0_0_8px_rgba(6,182,212,0.5)]"
+      className="bg-[#007AFF] h-full transition-all duration-1000 ease-linear"
       style={{ width: `${(timeLeft / 30) * 100}%` }}
     />
   </div>
 );
 
 const DeviceIcon: React.FC<{ isMac: boolean }> = ({ isMac }) => (
-  <div className="relative mb-3.5">
-    <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-cyan-500/20 border border-indigo-400/30 flex items-center justify-center text-indigo-300 shadow-md">
-      {isMac ? <Laptop className="w-8 h-8" /> : <Monitor className="w-8 h-8" />}
+  <div className="relative mb-3">
+    <div className="w-14 h-14 rounded-[12px] bg-[#202023] border border-[#2C2C2E] flex items-center justify-center text-[#007AFF] shadow-inner">
+      {isMac ? <Laptop className="w-7 h-7" /> : <Monitor className="w-7 h-7" />}
     </div>
-    <div className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-amber-500 flex items-center justify-center text-black shadow-md">
-      <ShieldAlert className="w-3.5 h-3.5 stroke-[2.5]" />
+    <div className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#FF9F0A] flex items-center justify-center text-black shadow-sm">
+      <ShieldAlert className="w-2.5 h-2.5 stroke-[2.5]" />
     </div>
   </div>
 );
 
-const DeviceInfoCard: React.FC<{ request: PairingRequest }> = ({ request }) => (
-  <div className="w-full bg-[#111319] border border-white/[0.08] rounded-xl p-3.5 mt-4 text-left space-y-2">
-    <div className="flex items-center justify-between">
-      <span className="text-xs font-medium text-slate-400">Имя устройства:</span>
-      <span className="text-xs font-semibold text-white truncate max-w-[170px]">
-        {request.deviceName}
-      </span>
+const DeviceInfoCard: React.FC<{ request: PairingRequest }> = ({ request }) => {
+  const { t } = useTranslation();
+
+  return (
+    <div className="w-full bg-black/30 border border-white/[0.08] rounded-[8px] p-3 mt-3.5 text-left space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[#8E8E93]">{t('pairing.deviceName')}</span>
+        <span className="text-[12px] font-medium text-[#F2F2F7] truncate max-w-[170px]">
+          {request.deviceName}
+        </span>
+      </div>
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[#8E8E93]">{t('pairing.ipAddress')}</span>
+        <span className="text-[11px] font-mono text-[#007AFF] font-medium">
+          {request.ip}:{request.port}
+        </span>
+      </div>
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[#8E8E93]">{t('devices.deviceId')}</span>
+        <span className="text-[11px] font-mono text-[#636366]">
+          {request.deviceId}
+        </span>
+      </div>
     </div>
-    <div className="flex items-center justify-between">
-      <span className="text-xs font-medium text-slate-400">IP адрес:</span>
-      <span className="text-xs font-mono text-cyan-300 font-semibold">
-        {request.ip}:{request.port}
-      </span>
-    </div>
-    <div className="flex items-center justify-between">
-      <span className="text-xs font-medium text-slate-400">ID устройства:</span>
-      <span className="text-[11px] font-mono text-slate-400">
-        {request.deviceId}
-      </span>
-    </div>
-  </div>
-);
+  );
+};
 
 interface ActionButtonsProps {
   onRespond: (approved: boolean) => void;
 }
 
-const ActionButtons: React.FC<ActionButtonsProps> = ({ onRespond }) => (
-  <div className="grid grid-cols-2 gap-3 w-full mt-5">
-    <button
-      type="button"
-      onClick={() => onRespond(false)}
-      className="flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 active:scale-95 text-rose-300 hover:text-white border border-rose-500/25 font-semibold text-xs transition-all"
-    >
-      <X className="w-4 h-4" />
-      <span>Отклонить</span>
-    </button>
+const ActionButtons: React.FC<ActionButtonsProps> = ({ onRespond }) => {
+  const { t } = useTranslation();
 
-    <button
-      type="button"
-      onClick={() => onRespond(true)}
-      className="flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 active:scale-95 text-white font-semibold text-xs transition-all shadow-md shadow-indigo-600/30"
-    >
-      <Check className="w-4 h-4" />
-      <span>Разрешить</span>
-    </button>
-  </div>
-);
+  return (
+    <div className="grid grid-cols-2 gap-2.5 w-full mt-4">
+      <button
+        type="button"
+        onClick={() => onRespond(false)}
+        className="flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[6px] bg-white/[0.08] hover:bg-white/[0.14] active:bg-white/[0.05] text-[#FF453A] border border-white/[0.1] font-medium text-[12px] transition-colors cursor-pointer"
+      >
+        <X className="w-3.5 h-3.5" />
+        <span>{t('pairing.decline')}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => onRespond(true)}
+        className="flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-[6px] bg-[#007AFF] hover:bg-[#0071E3] active:bg-[#0062C4] text-white font-medium text-[12px] transition-colors shadow-[0_0.5px_1px_rgba(0,0,0,0.4)] cursor-pointer"
+      >
+        <Check className="w-3.5 h-3.5" />
+        <span>{t('pairing.allow')}</span>
+      </button>
+    </div>
+  );
+};
 
 export const PairingRequestModal: React.FC<PairingRequestModalProps> = ({ request, onRespond }) => {
+  const { t } = useTranslation();
   const [timeLeft, setTimeLeft] = useState(30);
 
   useEffect(() => {
@@ -107,6 +117,17 @@ export const PairingRequestModal: React.FC<PairingRequestModalProps> = ({ reques
     return () => clearInterval(interval);
   }, [request?.requestId]);
 
+  useEffect(() => {
+    if (!request) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onRespond(request.requestId, false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [request?.requestId, onRespond]);
+
   if (!request) return null;
 
   const isMac =
@@ -114,30 +135,43 @@ export const PairingRequestModal: React.FC<PairingRequestModalProps> = ({ reques
     request.deviceName.toLowerCase().includes('mac');
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
-      <div className="relative w-full max-w-sm bg-[#171a23] border border-white/[0.12] rounded-3xl shadow-2xl overflow-hidden animate-in zoom-in-95">
+    <div
+      data-modal
+      style={{ WebkitAppRegion: 'no-drag' } as any}
+      className="modal-overlay fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/40 backdrop-blur-md animate-in fade-in duration-150"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onRespond(request.requestId, false);
+        }
+      }}
+    >
+      <div
+        style={{ WebkitAppRegion: 'no-drag' } as any}
+        className="relative w-full max-w-[340px] bg-[#1c1c20]/80 backdrop-blur-2xl border border-white/10 rounded-[14px] shadow-[0_24px_50px_rgba(0,0,0,0.65),0_0_0_1px_rgba(255,255,255,0.08)] overflow-hidden select-none animate-in zoom-in-95 duration-150"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header Progress Bar for Timeout */}
         <ProgressHeader timeLeft={timeLeft} />
 
-        <div className="p-6 flex flex-col items-center text-center">
-          {/* Pulsing Icon */}
+        <div className="p-5 flex flex-col items-center text-center">
+          {/* Device Icon */}
           <DeviceIcon isMac={isMac} />
 
-          <h3 className="text-base font-bold text-white tracking-tight">
-            Запрос на сопряжение
+          <h3 className="text-[14px] font-semibold text-[#F2F2F7] tracking-tight">
+            {t('pairing.requestTitle')}
           </h3>
 
-          <p className="text-xs text-slate-400 mt-1">
-            Новое устройство запрашивает доступ для быстрого обмена файлами
+          <p className="text-[12px] text-[#8E8E93] mt-1 leading-normal">
+            {t('pairing.requestDesc')}
           </p>
 
           {/* Device Info Card */}
           <DeviceInfoCard request={request} />
 
           {/* Timeout badge */}
-          <div className="flex items-center gap-1.5 text-[11px] text-slate-400 mt-3 font-mono">
-            <Clock className="w-3 h-3 text-slate-400" />
-            <span>Авто-отклонение через {timeLeft} сек.</span>
+          <div className="flex items-center gap-1.5 text-[11px] text-[#8E8E93] mt-3 font-mono">
+            <Clock className="w-3 h-3 text-[#8E8E93]" />
+            <span>{t('pairing.autoDecline', { seconds: timeLeft })}</span>
           </div>
 
           {/* Action Buttons */}

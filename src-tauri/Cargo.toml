@@ -1,0 +1,58 @@
+[package]
+name = "macdrop"
+version = "2.4.0"
+description = "MacDrop local network file transfer"
+authors = ["Andrey"]
+license = ""
+repository = ""
+edition = "2024"
+rust-version = "1.90"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "macdrop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+cc = "1"
+tauri-build = { version = "2.7.2", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2.12.3", features = ["tray-icon", "image-png", "macos-private-api"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tempfile = "3"
+sha2 = "0.10"
+fs2 = "0.4"
+rcgen = "0.13"
+axum-server = {version="0.8", features= ["tls-rustls-no-provider"] }
+rustls = {version="0.23", default-features=false, features= ["ring", "std", "tls12"] }
+axum = { version = "0.8" }
+tower-http = { version = "0.6", features = ["cors"] }
+dirs = "6"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.9"
+local-ip-address = "0.6"
+reqwest = { version = "0.12", features = ["stream", "json", "rustls-tls-manual-roots"] }
+rfd = "0.15"
+open = "5"
+futures-util = "0.3"
+zip = "2"
+urlencoding = "2.1"
+window-vibrancy = "0.8"
+tauri-plugin-updater = "2"
+igd-next = "0.16"
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = "4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.56"

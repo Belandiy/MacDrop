@@ -13,6 +13,7 @@ export interface PairedDevice {
   receiveEnabled?: boolean;
   connectionMode?: 'local' | 'remote' | 'offline';
   authToken?: string;
+  platform?: string;
 }
 
 export interface MacDropApi {
@@ -20,6 +21,7 @@ export interface MacDropApi {
   saveConfig: (config: any) => Promise<any>;
   selectFolder: () => Promise<string>;
   openFolder: () => Promise<boolean>;
+  openFile?: (filename: string) => Promise<boolean>;
   getStatus: () => Promise<any>;
   getPathForFile: (file: any) => string;
   sendDroppedFiles: (filePaths: string[], targetDeviceId?: string) => Promise<any>;
@@ -32,7 +34,10 @@ export interface MacDropApi {
   toggleAutostart: (enable: boolean) => Promise<boolean>;
   minimizeWindow: () => void;
   maximizeWindow?: () => void;
+  fillWindow?: () => void;
   closeWindow: () => void;
+  resizeWindow?: (width: number, height: number) => void;
+  startDragging?: () => Promise<void> | void;
   pairDevice: (input: string) => Promise<{ success: boolean; peer?: any; error?: string }>;
   unpairDevice: (deviceId?: string) => Promise<boolean>;
   getDiscoveredPeers: () => Promise<any[]>;
@@ -42,6 +47,7 @@ export interface MacDropApi {
   onProgressUpdate: (callback: (progress: any) => void) => () => void;
   platform: string;
   version: string;
+  setUpnpEnabled: (enable: boolean) => Promise<import("./components/settings/UpnpStatusSection").UpnpStatus>;
   getUpnpStatus: () => Promise<any>;
   checkForUpdates: () => Promise<any>;
   installUpdate: () => Promise<void>;
@@ -52,6 +58,7 @@ export interface MacDropApi {
   onUpdateProgress?: (callback: (progress: UpdateProgressInfo) => void) => () => void;
   cancelTransfer?: () => Promise<boolean>;
   respondPairingRequest?: (requestId: string, approved: boolean) => Promise<boolean>;
+  onPairingRequired?: (callback: (id: string) => void) => () => void;
   onPairingRequest?: (callback: (request: { requestId: string; deviceId: string; deviceName: string; ip: string; port: number }) => void) => () => void;
   getMobileShareInfo?: () => Promise<{ ips: string[]; port: number; token: string; url: string; computerName: string }>;
   regenerateMobileToken?: () => Promise<{ ips: string[]; port: number; token: string; url: string; computerName: string }>;
@@ -60,7 +67,14 @@ export interface MacDropApi {
   openLogsFolder?: () => Promise<boolean>;
   onLogEntry?: (callback: (entry: LogEntry) => void) => () => void;
   onLogsCleared?: (callback: () => void) => () => void;
+  onDragDrop?: (callback: (payload: DragDropPayload) => void) => () => void;
 }
+
+export type DragDropPayload =
+  | { type: 'enter'; paths: string[]; position: { x: number; y: number } }
+  | { type: 'over'; position: { x: number; y: number } }
+  | { type: 'drop'; paths: string[]; position: { x: number; y: number } }
+  | { type: 'leave' };
 
 export interface UpdateProgressInfo {
   percent: number;
