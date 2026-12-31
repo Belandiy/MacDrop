@@ -248,6 +248,7 @@ export const en: LocaleSchema = {
 
   // Pairing Modal & Requests
   pairing: {
+    repair: 'Pair again. Click Pair, approve the request on {id}, then resend the file.',
     modalTitle: 'Pair Devices',
     scanQr: 'Scan QR with phone for Web Drop',
     webDropDesc: 'Securely share files in the current session without installing apps.',

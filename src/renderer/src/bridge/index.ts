@@ -96,6 +96,11 @@ export function initTauriBridge(): void {
       return await invokeTauri('respond_pairing_request', { requestId, approved }, false);
     },
 
+    onPairingRequired: (callback) => {
+      const subscription = tauriEvent.listen<string>('pairing-required', ({ payload }) => callback(payload));
+      return () => { void subscription.then((unsubscribe) => unsubscribe()); };
+    },
+
     onPairingRequest: (callback) => {
       if (tauriEvent?.listen) {
         let unlistenFn: (() => void) | null = null;

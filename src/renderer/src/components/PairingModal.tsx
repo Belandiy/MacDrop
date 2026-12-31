@@ -26,6 +26,7 @@ interface PairingModalProps {
   platform?: string;
   discoveredPeers?: DiscoveredPeerItem[];
   onPairWithCode: (codeOrIp: string) => Promise<{ success: boolean; error?: string }>;
+  repairId?: string | null;
   pairedDevices?: any[];
 }
 
@@ -134,6 +135,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
   deviceId,
   discoveredPeers = [],
   onPairWithCode,
+  repairId,
   pairedDevices = []
 }) => {
   const { t } = useTranslation();
@@ -181,7 +183,8 @@ export const PairingModal: React.FC<PairingModalProps> = ({
   // Trigger discovery sweep and fetch mobile URL on modal open
   useEffect(() => {
     if (isOpen) {
-      setError(null);
+      setSelectedPeerId(repairId ?? null);
+      setError(repairId ? t('pairing.repair', { id: repairId }) : null);
       setSuccessNotice(null);
       setIsSubmitting(false);
       setShowMobileQr(false);
@@ -203,7 +206,7 @@ export const PairingModal: React.FC<PairingModalProps> = ({
       setManualIp('');
       setIpValidationError(null);
     }
-  }, [isOpen]);
+  }, [isOpen, repairId]);
 
   useEffect(() => {
     if (!isOpen || !showMobileQr) return;

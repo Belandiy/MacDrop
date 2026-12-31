@@ -54,6 +54,7 @@ export default function App() {
 
         {/* Global Shared Modals */}
         <PairingModal
+          repairId={appLogic.repairId}
           isOpen={isPairingOpen}
           onClose={() => setIsPairingOpen(false)}
           deviceId={config.deviceId}

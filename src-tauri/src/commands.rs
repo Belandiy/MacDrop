@@ -497,7 +497,8 @@ pub async fn pair_device(
         };
 
         {
-            let mut cfg = state.config.write().await;
+            let mut current = state.config.write().await;
+            let mut cfg = current.clone();
             if let Some(existing) = cfg.paired_devices.iter_mut().find(|d| d.id == peer_device_id) {
                 if existing.tls_certificate.is_some() && existing.tls_certificate != paired_peer.tls_certificate {
                     return Err("Peer certificate changed".into());
@@ -518,7 +519,9 @@ pub async fn pair_device(
                 paired_peer.port = actual_port;
                 cfg.paired_devices.push(paired_peer.clone());
             }
-            crate::config::save_config(&cfg);
+            crate::config::try_save_config(&cfg)
+                .map_err(|e| format!("Не удалось сохранить привязку: {e}"))?;
+            *current = cfg;
         }
 
         state.logger.info("Pairing", &format!("Successfully paired with device \"{}\" ({}:{})", peer_device_name, target_ip, actual_port), None);

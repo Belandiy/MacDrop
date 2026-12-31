@@ -18,7 +18,7 @@ use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 
-use crate::config::{save_config, AppConfig, PairedDevice};
+use crate::config::{AppConfig, PairedDevice};
 use crate::logger::AppLogger;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -466,7 +466,8 @@ async fn handle_pair(
             .as_millis() as i64;
 
         let (resp_device_id, resp_device_name) = {
-            let mut cfg = state.config.write().await;
+            let mut current = state.config.write().await;
+            let mut cfg = current.clone();
             if let Some(existing) = cfg.paired_devices.iter_mut().find(|d| d.id == payload.device_id) {
                 existing.original_name = payload.device_name.clone();
                 existing.ip = effective_ip.clone();
@@ -477,8 +478,12 @@ async fn handle_pair(
                 existing.last_seen = now;
                 existing.connection_mode = Some("local".to_string());
             }
-            save_config(&cfg);
-            (cfg.device_id.clone(), cfg.device_name.clone())
+            if let Err(error) = crate::config::try_save_config(&cfg) {
+                state.logger.error("Pairing", &format!("Cannot save pairing: {error}"), None);
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            *current = cfg;
+            (current.device_id.clone(), current.device_name.clone())
         };
 
         // Keep discovered_peers in sync so the device is immediately visible on radar / pairing UI
@@ -636,15 +641,20 @@ async fn handle_pair(
             };
 
             let (resp_device_id, resp_device_name) = {
-                let mut cfg = state.config.write().await;
+                let mut current = state.config.write().await;
+                let mut cfg = current.clone();
                 if let Some(old) = cfg.paired_devices.iter().find(|d| d.id == device_id) {
                     paired.custom_name = old.custom_name.clone();
                     paired.receive_enabled = old.receive_enabled;
                 }
                 cfg.paired_devices.retain(|d| d.id != device_id);
                 cfg.paired_devices.push(paired);
-                save_config(&cfg);
-                (cfg.device_id.clone(), cfg.device_name.clone())
+                if let Err(error) = crate::config::try_save_config(&cfg) {
+                    state.logger.error("Pairing", &format!("Cannot save pairing: {error}"), None);
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                *current = cfg;
+                (current.device_id.clone(), current.device_name.clone())
             };
 
             // Keep discovered_peers in sync
@@ -1497,12 +1507,13 @@ mod tests {
     async fn pairing_approval_and_rejection() {
         let dir = tempfile::tempdir().unwrap();
         let state = transfer_state(dir.path());
-        for approved in [false, true] {
+        for (approved, upgrade) in [(false, false), (true, false), (false, true), (true, true)] {
             let request = serde_json::from_value(serde_json::json!({
-                "deviceId":"pc-test", "deviceName":"Laptop", "authToken":"test-token", "port":52520
+                "deviceId":"pc-test", "deviceName":"Laptop", "authToken":if upgrade { "new" } else { "test-token" },
+                "tlsCertificate":upgrade.then_some("cert"), "port":52520
             })).unwrap();
             let task = tokio::spawn(handle_pair(ConnectInfo("127.0.0.1:5000".parse().unwrap()),
-                State(state.clone()), None, Json(request)));
+                State(state.clone()), upgrade.then_some(axum::Extension(SecureTransport)), Json(request)));
             let reply = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 loop {
                     let mut requests = state.pending_pairing_requests.lock().await;
@@ -1517,7 +1528,13 @@ mod tests {
             let response = task.await.unwrap().into_response();
             assert_eq!(response.status(), if approved { StatusCode::OK } else { StatusCode::FORBIDDEN });
             let cfg = state.config.read().await;
-            assert_eq!(cfg.paired_devices.iter().any(|p| p.id == "pc-test"), approved);
+            assert_eq!(cfg.paired_devices.iter().any(|p| p.id == "pc-test"), approved || upgrade);
+            if upgrade {
+                let saved = crate::config::load_config().unwrap();
+                let peer = saved.paired_devices.iter().find(|p| p.id == "pc-test").unwrap();
+                assert_eq!(peer.tls_certificate.as_deref(), approved.then_some("cert"));
+                assert_eq!(peer.auth_token.as_deref(), Some(if approved { "new" } else { "test-token" }));
+            }
         }
     }
 

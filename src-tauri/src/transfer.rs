@@ -7,6 +7,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+async fn request_repair(state: &EngineState, id: &str) -> String {
+    use tauri::Emitter;
+    if let Some(app) = state.app_handle.read().await.as_ref() {
+        let _ = app.emit("pairing-required", id);
+    }
+    format!("Повторно свяжите устройства и подтвердите запрос на {id}. Затем повторите отправку.")
+}
+
+fn requires_upgrade(status: &serde_json::Value, id: &str) -> bool {
+    status["deviceId"].as_str() == Some(id)
+        && status["tlsCertificate"].as_str().is_some_and(|s| !s.is_empty())
+}
+
 pub async fn execute_peer_transfer(
     state: Arc<EngineState>,
     file_paths: Vec<String>,
@@ -91,7 +104,7 @@ pub(crate) async fn send_with_fallback(
         state.emit_status_changed().await;
         return Ok(true);
     }
-    let (target_ip, mut target_port, auth_token, peer_name, peer_id, remote_ip, remote_port) = {
+    let (target_ip, mut target_port, auth_token, certificate, peer_name, peer_id, remote_ip, remote_port) = {
         let cfg = state.config.read().await;
         let discovered = state.discovered_peers.read().await;
 
@@ -107,6 +120,7 @@ pub(crate) async fn send_with_fallback(
                     ip,
                     port,
                     paired.auth_token.clone(),
+                    paired.tls_certificate.clone(),
                     paired.custom_name.clone(),
                     paired.id.clone(),
                     paired.remote_ip.clone(),
@@ -116,6 +130,7 @@ pub(crate) async fn send_with_fallback(
                 (
                     peer.ip.clone(),
                     peer.port,
+                    None,
                     None,
                     peer.name.clone(),
                     peer.id.clone(),
@@ -135,6 +150,7 @@ pub(crate) async fn send_with_fallback(
                 ip,
                 port,
                 first_paired.auth_token.clone(),
+                first_paired.tls_certificate.clone(),
                 first_paired.custom_name.clone(),
                 first_paired.id.clone(),
                 first_paired.remote_ip.clone(),
@@ -145,14 +161,6 @@ pub(crate) async fn send_with_fallback(
         }
     };
 
-    let certificate = state
-        .config
-        .read()
-        .await
-        .paired_devices
-        .iter()
-        .find(|p| p.id == peer_id)
-        .and_then(|p| p.tls_certificate.clone());
     let mut alt_port = fallback(target_port);
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -165,6 +173,20 @@ pub(crate) async fn send_with_fallback(
         let cfg = state.config.read().await;
         cfg.device_id.clone()
     };
+
+    // Migrated HTTP records can be stale on only one side. Never send the
+    // old token or file to a known TLS peer before the user approves pairing.
+    if certificate.is_none() {
+        if let Ok(reply) = client.get(format!("http://{target_ip}:{target_port}/api/status"))
+            .timeout(std::time::Duration::from_secs(2)).send().await
+        {
+            if let Ok(status) = reply.json::<serde_json::Value>().await {
+                if requires_upgrade(&status, &peer_id) {
+                    return Err(request_repair(&state, &peer_id).await);
+                }
+            }
+        }
+    }
 
     for path_str in file_paths {
         let path = PathBuf::from(&path_str);
@@ -367,6 +389,14 @@ pub(crate) async fn send_with_fallback(
                         }
                         break;
                     } else {
+                        if st == reqwest::StatusCode::UNAUTHORIZED
+                            || (st == reqwest::StatusCode::FORBIDDEN
+                                && certificate.is_none()
+                                && resp.text().await.is_ok_and(|body| body == "HTTPS required"))
+                        {
+                            last_err_desc = request_repair(&state, &peer_id).await;
+                            break;
+                        }
                         last_err_desc = format!("HTTP {}", st);
                         if st.as_u16() == 507
                             || (st.is_client_error() && !matches!(st.as_u16(), 404 | 429))
@@ -476,6 +506,14 @@ pub(crate) async fn send_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_pairing_upgrade_requires_matching_tls_peer() {
+        let status = serde_json::json!({"deviceId":"PC", "tlsCertificate":"cert"});
+        assert!(requires_upgrade(&status, "PC"));
+        assert!(!requires_upgrade(&status, "OTHER"));
+        assert!(!requires_upgrade(&serde_json::json!({"deviceId":"PC"}), "PC"));
+    }
 
     #[tokio::test]
     async fn test_transfer_to_mobile_web() {

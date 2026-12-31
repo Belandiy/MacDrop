@@ -30,6 +30,14 @@ export function useAppLogic() {
 
   const [selectedDevice, setSelectedDevice] = useState<PairedDevice | null>(null);
   const [isPairingOpen, setIsPairingOpen] = useState(false);
+  const [repairId, setRepairId] = useState<string | null>(null);
+  useEffect(() => window.macdrop?.onPairingRequired?.((id) => {
+    setRepairId(id);
+    setIsPairingOpen(true);
+  }), []);
+  useEffect(() => {
+    if (!isPairingOpen) setRepairId(null);
+  }, [isPairingOpen]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [updateState, setUpdateState] = useState<UpdateStateInfo>({ status: 'idle' });
@@ -347,6 +355,7 @@ export function useAppLogic() {
     status,
     selectedDevice,
     setSelectedDevice,
+    repairId,
     isPairingOpen,
     setIsPairingOpen,
     isSettingsOpen,
