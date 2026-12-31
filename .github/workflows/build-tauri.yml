@@ -76,8 +76,15 @@ jobs:
         include:
           - os: macos-latest
             bundles: app,dmg
+            target: aarch64-apple-darwin
+            arch: arm64
+          - os: macos-latest
+            bundles: app,dmg
+            target: x86_64-apple-darwin
+            arch: x86_64
           - os: windows-latest
             bundles: nsis
+            arch: x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +93,8 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'macOS'
+        run: rustup target add ${{ matrix.target }}
       - run: npm ci
       - name: Verify tag and signing inputs
         shell: bash
@@ -105,20 +114,47 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: MacDrop ${{ github.ref_name }}
           releaseDraft: true
-          args: --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json
+          args: ${{ matrix.target && format('--target {0}', matrix.target) || '' }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json
       - name: Collect manual installation packages
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p release
           if [ "$RUNNER_OS" = "macOS" ]; then
-            app=src-tauri/target/release/bundle/macos/MacDrop.app
+            app=src-tauri/target/${{ matrix.target }}/release/bundle/macos/MacDrop.app
+            lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/macdrop"
             codesign --verify --strict "$app"
-            ditto -c -k --keepParent "$app" release/MacDrop-macOS.zip
+            suffix=macOS-Intel
+            if [ "${{ matrix.arch }}" = arm64 ]; then suffix=arm64-mac; fi
+            zip="release/MacDrop-${GITHUB_REF_NAME#v}-$suffix.zip"
+            ditto -c -k --keepParent "$app" "$zip"
+            gh release upload "$GITHUB_REF_NAME" "$zip" --clobber
           else
             node scripts/copy-tauri-portable.js
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: MacDrop-${{ runner.os }}
+          name: MacDrop-${{ runner.os }}-${{ matrix.arch }}
           path: release/
           if-no-files-found: error
+
+  electron-manifests:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Electron manifests from the exact draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          dir="$RUNNER_TEMP/electron"
+          version="${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" -D "$dir" -p latest.json \
+            -p '*-setup.exe' -p "MacDrop-$version-arm64-mac.zip" -p "MacDrop-$version-macOS-Intel.zip"
+          node scripts/electron-manifests.mjs "$dir"
+          gh release upload "$GITHUB_REF_NAME" "$dir/latest.yml" "$dir/latest-mac.yml" --clobber
