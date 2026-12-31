@@ -143,7 +143,8 @@ pub fn load_config() -> std::io::Result<AppConfig> {
         let content = fs::read(&file_path)?;
         if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&content) {
             cfg.wan_ip = None;
-            if cfg.api_port == 8384 {
+            // Electron can persist its next free HTTP port, including the Tauri TLS port.
+            if matches!(cfg.api_port, 8384 | crate::secure::PORT) {
                 cfg.api_port = 52520;
                 try_save_config(&cfg)?;
             }
@@ -203,18 +204,20 @@ mod tests {
     #[test]
     fn migrate_legacy_settings_without_losing_pairing() {
         let dir = get_config_dir();
-        let old = serde_json::json!({
-            "targetFolder":dir.join("inbox"),"autoStart":false,"notifications":true,
-            "deviceId":"MAC-1234","deviceName":"Mac","apiPort":8384,"apiKey":"fixture",
-            "pairedDevices":[{"id":"PC-1234","originalName":"Test","customName":"Office",
-             "ip":"127.0.0.1","port":52520,"pairedAt":"today","lastSeen":1,"authToken":"fixture"}]
-        });
-        fs::write(get_config_file_path(),old.to_string()).unwrap();
-        let cfg = load_config().unwrap();
-        assert_eq!(cfg.api_port,52520);
-        assert_eq!(cfg.paired_devices[0].auth_token.as_deref(),Some("fixture"));
-        assert!(cfg.paired_devices[0].tls_certificate.is_none());
-        assert_eq!(load_config().unwrap().paired_devices[0].custom_name,"Office");
+        for port in [8384, crate::secure::PORT] {
+            let old = serde_json::json!({
+                "targetFolder":dir.join("inbox"),"autoStart":false,"notifications":true,
+                "deviceId":"MAC-1234","deviceName":"Mac","apiPort":port,"apiKey":"fixture",
+                "pairedDevices":[{"id":"PC-1234","originalName":"Test","customName":"Office",
+                 "ip":"127.0.0.1","port":52520,"pairedAt":"today","lastSeen":1,"authToken":"fixture"}]
+            });
+            fs::write(get_config_file_path(),old.to_string()).unwrap();
+            let cfg = load_config().unwrap();
+            assert_eq!(cfg.api_port,52520);
+            assert_eq!(cfg.paired_devices[0].auth_token.as_deref(),Some("fixture"));
+            assert!(cfg.paired_devices[0].tls_certificate.is_none());
+            assert_eq!(load_config().unwrap().paired_devices[0].custom_name,"Office");
+        }
     }
 
     #[test]
