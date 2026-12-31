@@ -11,7 +11,27 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      duplicate: ${{ steps.check.outputs.duplicate }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          fetch-depth: 0
+      - id: check
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF" != refs/heads/main ]]; then exit 0; fi
+          # A simultaneous branch + version tag push is built by the tag run.
+          tag="v$(node -p 'require("./package.json").version')"
+          if git tag --points-at HEAD | grep -Fxq "$tag"; then
+            echo "duplicate=true" >> "$GITHUB_OUTPUT"
+          fi
+
   verify:
+    needs: plan
+    if: needs.plan.outputs.duplicate != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -26,17 +46,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
       - run: npm test
-      - run: npm run build:tauri
+      # Debug tests use devUrl. Tauri runs beforeBuildCommand once during packaging.
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-      - run: npm run build
+      # Tags get their signed packages in the release matrix below.
+      - if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: npm run build
         env:
           MACDROP_UPDATER_PUBLIC_KEY: ${{ vars.MACDROP_UPDATER_PUBLIC_KEY }}
-      - if: runner.os == 'macOS'
+      - if: runner.os == 'macOS' && !startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p release
           codesign --verify --strict src-tauri/target/release/bundle/macos/MacDrop.app
           ditto -c -k --keepParent src-tauri/target/release/bundle/macos/MacDrop.app release/MacDrop-macOS.zip
-      - uses: actions/upload-artifact@v4
+      - if: "!startsWith(github.ref, 'refs/tags/v')"
+        uses: actions/upload-artifact@v4
         with:
           name: MacDrop-${{ runner.os }}
           path: release/
@@ -83,3 +106,19 @@ jobs:
           releaseName: MacDrop ${{ github.ref_name }}
           releaseDraft: true
           args: --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json
+      - name: Collect manual installation packages
+        shell: bash
+        run: |
+          mkdir -p release
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            app=src-tauri/target/release/bundle/macos/MacDrop.app
+            codesign --verify --strict "$app"
+            ditto -c -k --keepParent "$app" release/MacDrop-macOS.zip
+          else
+            node scripts/copy-tauri-portable.js
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacDrop-${{ runner.os }}
+          path: release/
+          if-no-files-found: error
